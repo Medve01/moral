@@ -1,6 +1,8 @@
 # Technical Specification: moral
 
-**Changelog (2026-12-08):** Revised from critique P0/must-decide items. Locked finding identity, status machine, state backend, collect retries, JSON envelopes, secrets/auth/packaging, and Actions schedule. Renamed CLI/paths/docs to **moral** consistently. Soft spots tightened (fuzzy dedupe, `fail_on` timing, retention, triage CLI).
+**Changelog (2026-12-08):**
+- Revised from critique P0/must-decide items. Locked finding identity, status machine, collect retries, JSON envelopes, secrets/auth, and Actions schedule. Renamed CLI/paths/docs to **moral**. Soft spots tightened (fuzzy dedupe, `fail_on` timing, retention, triage CLI).
+- Follow-up: confirmed Anthropic model/`effort`/Batches cache facts from platform docs (replaced “spike later”); made results shipping configurable (git + non-default-branch options); deferred package publish channel.
 
 ---
 
@@ -16,16 +18,17 @@ Build a lightweight, stateful CLI tool and scheduled runner named **moral** that
 | CLI entrypoint | `moral` |
 | Config file | `moral.yaml` |
 | State / reports dir | `.moral/` |
-| Python package | `moral` (`pyproject.toml` project name `moral`) |
+| Python package (local) | `moral` (`pyproject.toml` project name `moral`) |
 | GitHub workflow file | `.github/workflows/moral.yml` |
 
-No short technical alias (`sec-review`, `.security-review`) is used. Historical references in older drafts are obsolete.
+No short technical alias (`sec-review`, `.security-review`) is used. Historical references in older drafts are obsolete. Registry publish (PyPI vs git-only) is deferred (§12).
 
 ### Non-goals (v1)
 
 - Not a Semgrep/CodeQL/Snyk replacement; moral complements SAST with LLM lifecycle review and remediation narrative.
 - Not a vuln-disclosure or ticket-filing workflow.
 - Not interactive PR-blocking review (batch latency is hours; use weekly/cron + optional `moral run --wait` for ad-hoc).
+- Not choosing or operating a public package registry — personal/local install is enough for now.
 
 ---
 
@@ -37,11 +40,12 @@ These defaults are normative for v1. Brief alternatives noted only where useful.
 | --- | --- | --- |
 | 1 | Finding fingerprint | See §6.1: `sha256` over normalized `category\|cwe\|file_path\|symbol_name` with empty-symbol fallback; golden tests required. |
 | 2 | Status machine | Durable statuses: `open`, `resolved`, `accepted_risk`. Per-run report flags: `is_new`, `is_regression`. No durable `new` status. |
-| 3 | State backend | Default **in-repo** `.moral/` for private repos. For **public** repos (or when `reporting.public_repo: true`): commit state+reports only to orphan branch `moral/state` (or upload Actions artifacts); never to the default branch. |
+| 3 | Results shipping | Destination is **configurable** (`results.destination`). Public repos **must not** commit findings/state/reports to the default branch. See §3.1. |
 | 4 | Collect vs 24h SLA | Idempotent `moral collect` on a retry cron (every 2h while `pending_batch` set), up to 24h; then mark batch failed. Do not assume 2h completion. |
 | 5 | JSON envelopes | Discovery: `{"findings":[...]}`. Verify: `{"verdicts":[...]}`. Conflict rules in §7.4. |
-| 6 | Secrets / auth / package | Deny-list + binary skip (§3.3); `ANTHROPIC_API_KEY` from env; package `moral`, console script `moral`. |
+| 6 | Secrets / auth / naming | Deny-list + binary skip (§3.3); `ANTHROPIC_API_KEY` from env; local package/CLI name `moral`. Publish channel deferred (§12). |
 | 7 | Schedule | Submit weekly; collect every 2h while pending; `concurrency` group; see §11. |
+| 8 | Model / effort / cache | Confirmed from Anthropic docs: model id `claude-fable-5-2`, Batches-supported; `output_config.effort`; batch prompt cache best-effort. See §4.1. |
 
 ---
 
@@ -53,19 +57,38 @@ Because the Message Batches API is asynchronous (typically 10–60 minutes, **gu
 
 * **Language:** Python 3.11+ (`anthropic` SDK, `pydantic` v2 for schema validation, `pyyaml` for config).
 * **Context Packing (v1 default):** Built-in packer that walks git-tracked text files (or filesystem walk when not a git repo), respects `.gitignore` + `moral.yaml` include/exclude. **Alternative:** optional `packer: repomix` invoking pinned `repomix` as a subprocess; not required for MVP.
-* **State Storage (v1 default):** Git-friendly JSON at `.moral/state.json`, written by a **single writer** (Actions `concurrency:` group `moral`, or local advisory lock on the state file). See §3.1 for public-repo posture.
+* **State Storage:** Local working copy at `.moral/state.json` during a run; **where results are persisted** is configurable (§3.1). Single writer (Actions `concurrency:` group `moral`, or local advisory lock).
 * **Scheduler:** GitHub Actions `schedule` (cron) or local `cron`/systemd timer — schedule must match collect retries (§11).
 
-### 3.1 Privacy posture & state backend
+### 3.1 Privacy posture & results shipping
 
 **By design, packed source is sent to Anthropic.** Operators must treat that as an explicit trust boundary.
 
-| Repo type | Default |
-| --- | --- |
-| Private | Commit `.moral/state.json` + `.moral/reports/` to the default branch (document the risk that findings describe vulnerabilities). |
-| Public (`reporting.public_repo: true` or detected `github.event.repository.private == false` in Actions) | **Do not** commit findings/state to the default branch. Persist to orphan branch `moral/state` **or** Actions artifacts only. Sample workflow uses orphan branch + artifact fallback. |
-
 Privacy gate (required before first `submit` in a repo): config must set `privacy.acknowledge_anthropic_upload: true`, or CLI flag `--i-understand-code-leaves-this-machine`. Without it, `submit`/`run` refuse.
+
+#### Configurable destination (`results.destination`)
+
+Where findings, `state.json`, and reports are shipped after reconcile is **configurable**. Git remains a first-class option; secure non–default-branch options are required for public repos.
+
+| `results.destination` | Behavior |
+| --- | --- |
+| `git_default_branch` | Commit `.moral/state.json` + `.moral/reports/` to the current/default branch. **Allowed only when the repo is private** (or `results.allow_default_branch_on_public: true` is explicitly set — discouraged). |
+| `git_orphan_branch` | Commit state+reports only to orphan branch `results.git.orphan_branch` (default `moral/state`). Never updates the default branch. |
+| `ci_artifacts` | Upload state+reports as CI artifacts (e.g. Actions `actions/upload-artifact`); no git commit of findings. |
+| `local_only` | Write under `.moral/` on the runner/workspace; operator copies elsewhere. Default for interactive local use. |
+| `s3` / `gcs` / `r2` | Upload to a **private** object bucket (`results.remote.*`). Optional client-side encryption (`results.remote.encrypt: true` with a key from env). |
+| `encrypted_remote` | Same as object-store backends but **requires** encryption before upload (age/age-like or KMS-wrapped key via `results.remote.encryption`). |
+
+Operators may combine destinations (e.g. `ci_artifacts` + `git_orphan_branch`) via `results.destinations: [...]` (list). If both list and singular `destination` are set, the list wins.
+
+#### Defaults by repo visibility
+
+| Repo type | Default destination(s) |
+| --- | --- |
+| Private | `git_default_branch` (document that findings describe vulnerabilities and enter git history). |
+| Public (`results.public_repo: true` or Actions `github.event.repository.private == false`) | **Do not** use `git_default_branch`. Default: `git_orphan_branch` + `ci_artifacts` fallback. |
+
+`moral collect` / workflow post-steps refuse `git_default_branch` when public unless the explicit override flag above is set, and log a warning even then.
 
 ### Core Workflow
 
@@ -101,9 +124,12 @@ Before upload, the packer:
 ## 4. Configuration (`moral.yaml`)
 
 ```yaml
-model: "claude-fable-5-2"
-effort: "medium" # low | medium | high — maps to the model's thinking/effort API parameter when supported; if unsupported by SDK/model, moral logs a warning and omits the field
-max_tokens: 16000
+model: "claude-fable-5-2" # Claude API ID — confirmed Batches-compatible (§4.1)
+# Mapped to Messages/Batches request field output_config.effort (§4.1).
+# Levels: low | medium | high | xhigh | max. Fable 5.2 API default if omitted: high.
+effort: "medium"
+# Hard cap on thinking + visible output combined. Raise for high/xhigh/max (thinking is always on for Fable 5.2).
+max_tokens: 32000
 
 privacy:
   acknowledge_anthropic_upload: false # must be true (or CLI override) before submit/run
@@ -139,11 +165,25 @@ passes:
 
 reporting:
   output_dir: ".moral/reports"
-  public_repo: false # true → do not write state/reports to default branch (orphan branch / artifacts)
   min_confidence: "medium" # low | medium | high
   fail_on_new_severity: "high" # none | low | medium | high | critical — evaluated at end of successful collect/run only
   fail_on_incomplete: true # exit 1 if any pass is incomplete/refusal after collect
   max_findings_per_pass: 40
+
+# Where state + reports are persisted after reconcile (§3.1).
+results:
+  public_repo: false # true (or Actions detects public) → refuse git_default_branch
+  allow_default_branch_on_public: false # explicit override; discouraged
+  # Singular form; or use destinations: [git_orphan_branch, ci_artifacts]
+  destination: "local_only" # git_default_branch | git_orphan_branch | ci_artifacts | local_only | s3 | gcs | r2 | encrypted_remote
+  # destinations: ["git_orphan_branch", "ci_artifacts"]
+  git:
+    orphan_branch: "moral/state"
+  remote:
+    bucket: ""          # for s3/gcs/r2
+    prefix: "moral/"
+    encrypt: false      # client-side encrypt before upload when true
+    encryption: "age"   # age | kms — required when destination is encrypted_remote
 
 collect:
   poll_interval_seconds: 60
@@ -157,18 +197,31 @@ state:
 
 verify:
   max_findings_per_request: 30 # chunk open findings across multiple verify requests in the same batch if needed
+
+# Prompt-cache TTL on the shared codebase block (Batches recommend 1h).
+cache:
+  ttl: "1h" # 5m | 1h → cache_control: {type: ephemeral, ttl: ...}
 ```
 
-### API assumption spike (pre-implementation checklist)
+### 4.1 Confirmed Anthropic API facts (docs, not a deferred spike)
 
-Before coding against production traffic, confirm and record in a short `docs/api-spike.md` (out of band for this spec file if preferred):
+Sources checked 2026-12-08 (Claude platform docs). moral v1 **shall** use these as written; do not re-open as “spike later.”
 
-1. `claude-fable-5-2` is Batches-compatible for the pinned `anthropic` SDK.
-2. `effort` is accepted (or safely omitted).
-3. Ephemeral `cache_control` yields cache reads **across** multiple items in one batch that share the same prefix (cost model depends on this; if not, document degraded cost).
-4. `count_tokens` availability vs `len/4` heuristic for `pack`.
+| Topic | Confirmed fact | Source |
+| --- | --- | --- |
+| Model ID | `claude-fable-5-2` is a real Claude API model ID (Claude Fable 5.2). | [Models overview](https://platform.claude.com/docs/en/models/overview), [Fable 5.2 overview](https://platform.claude.com/docs/en/models/fable-5-2/overview) |
+| Batches compatibility | “All active models support the Message Batches API.” Fable 5.2 is an active model → Batches-compatible on the Claude API. Same Messages request shape nested under each batch item’s `params`. | [Message Batches / batch processing](https://platform.claude.com/docs/en/build-with-claude/batch-processing) |
+| Effort parameter | Real API field: **`output_config.effort`**. Not a free-form “thinking budget_tokens” on Fable 5.2 — adaptive thinking is always on; `thinking: {type: "enabled", budget_tokens: N}` and `thinking: {type: "disabled"}` return **400**. Levels for Fable 5.2: `low`, `medium`, `high`, `xhigh`, `max`. API default if omitted: **`high`**. moral’s YAML `effort` maps 1:1 into `output_config.effort` on every batch `params` object. | [Effort](https://platform.claude.com/docs/en/build-with-claude/effort), [Fable 5.2 migration](https://platform.claude.com/docs/en/models/fable-5-2/migration-guide) |
+| Prompt cache in Batches | Supported. Put identical `cache_control` breakpoints on the shared prefix in **every** batch request. Discounts stack with Batch pricing. | [Batch processing — prompt caching](https://platform.claude.com/docs/en/build-with-claude/batch-processing#using-prompt-caching-with-message-batches) |
+| Cross-item cache hits | **Best-effort, not guaranteed.** Concurrent/async processing means hit rates typically **30–98%** depending on traffic. Prefer **`ttl: "1h"`** (not default 5m) because batches often run longer than 5 minutes. Cost estimates must treat cache reads as probabilistic, not 100%. | Same Batches + [Prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) docs |
+| Token counting | `POST /v1/messages/count_tokens` exists on the Messages API; use when `ANTHROPIC_API_KEY` is present. Offline `pack` may fall back to `len/4` labeled as estimate. | [Messages API — count_tokens](https://platform.claude.com/docs/en/api/messages) |
 
-v1 proceeds with the parameters above; if the spike fails an item, update this section before release—do not silently ship broken cost assumptions.
+**Narrow residual uncertainty (stated, not deferred):** Exact cache hit rate for a given moral batch cannot be known a priori; implementers must log `cache_read_tokens` / `cache_creation_tokens` per run and must not fail the product if hits are low. No other model/`effort`/Batches questions remain open for v1.
+
+**Implementation notes from the same docs:**
+- Thinking tokens count toward `max_tokens`; a too-small cap can yield `stop_reason: max_tokens` with only a thinking block — mark pass incomplete.
+- Do not use `max_tokens: 0` (cache pre-warm) inside a batch — unsupported.
+- Select response content blocks by `type` (thinking may precede text).
 
 ---
 
@@ -176,7 +229,15 @@ v1 proceeds with the parameters above; if the spike fails an item, update this s
 
 ### Prompt Caching (Cost Optimization)
 
-All requests in a single batch share the same packed codebase. Structure `messages` so the repository payload is the **first** content block with `"cache_control": {"type": "ephemeral"}`, then pass-specific instructions. This stacks prompt caching on top of the Batch API discount when the platform supports cross-item cache hits.
+All requests in a single batch share the same packed codebase. Structure each request’s content so the repository payload is a shared prefix block with:
+
+```json
+"cache_control": {"type": "ephemeral", "ttl": "1h"}
+```
+
+(`ttl` from `cache.ttl` in config; default `1h` for Batches). Then append pass-specific instructions **after** the cached prefix, identically across discovery and verify items.
+
+This stacks prompt caching with the Batch API discount **when hits occur**. Hits across concurrently processed batch items are **best-effort** (documented typical range 30–98%); moral must log observed cache usage per run and price estimates should show a range or “assuming cache hit rate X%” rather than assuming full cross-item reuse.
 
 ### Multi-Pass Design
 
@@ -485,8 +546,8 @@ moral reopen <FINDING_ID>
 
 Sample `.github/workflows/moral.yml` requirements:
 
-1. **Submit job** — weekly cron (e.g. Monday 02:00 UTC): `moral submit`, upload `.moral/` as artifact; if private + in-repo state, commit via bot; if public, push only to `moral/state` orphan branch.
-2. **Collect job** — cron every 2 hours: `moral collect` (no `--wait`). Idempotent: exits 0 when nothing pending or still processing; reconciles when ended.
+1. **Submit job** — weekly cron (e.g. Monday 02:00 UTC): `moral submit`. Persist working `.moral/` according to `results.destination(s)` (§3.1): e.g. upload CI artifacts always as a safety net; for private + `git_default_branch`, commit via bot; for public, never default branch — use `git_orphan_branch` and/or artifacts / private bucket.
+2. **Collect job** — cron every 2 hours: `moral collect` (no `--wait`). Idempotent: exits 0 when nothing pending or still processing; reconciles when ended; ships results per configured destinations.
 3. **`concurrency`:** group `moral`, `cancel-in-progress: false`.
 4. **Permissions:** least privilege; API key in environment secret; no key in PR-from-fork paths.
 5. **Do not** assume completion within 2 hours of submit; the 2-hour collect cadence covers the ≤24h Batches SLA.
@@ -496,25 +557,25 @@ Local cron equivalent: submit weekly; `moral collect` every 2h.
 
 ---
 
-## 12. Packaging
+## 12. Packaging & publish channel
 
-* **Distribution:** Installable Python package (`pip install` / `uv tool install`) with `pyproject.toml` name `moral`, console script `moral`.
-* **Pinned deps:** `anthropic` (Batches-capable version), `pydantic>=2`, `pyyaml`. Optional extra `repomix` if subprocess packer enabled.
-* **This repo:** The moral tool itself lives here; consumer repos depend on the published package (or git URL) and add `moral.yaml` + workflow. The sample workflow documents both “developing moral” and “consuming moral” lightly; v1 focuses on moral as a reusable CLI.
+* **Local shape (in scope):** Develop moral as a Python project with `pyproject.toml` name `moral` and console script `moral`, pinned deps `anthropic` (Batches-capable), `pydantic>=2`, `pyyaml`. Optional extra for `repomix`.
+* **Publish channel (out of scope / deferred):** Whether moral is published to PyPI, installed only from this git repo, or vendored into consumer repos is **not decided** and does **not** block implementation. Personal/local use is enough for now — document install-from-source in a README when coding starts; revisit distribution later.
 
 ---
 
 ## 13. Acceptance Criteria for the Coding Agent
 
 1. `moral pack` runs offline with heuristic estimate (or `count_tokens` if key present), respects `.gitignore` + config excludes + secrets policy, prints file list + estimate; exits 2 if over `max_input_tokens`.
-2. `moral submit` produces valid Anthropic Message Batches JSONL with `cache_control` on the shared codebase block, discovery + chunked verify requests, model `claude-fable-5-2`, and refuses without privacy acknowledgement.
+2. `moral submit` produces valid Anthropic Message Batches requests with model `claude-fable-5-2`, `output_config.effort` from config, `cache_control: {type: ephemeral, ttl}` on the shared codebase block in **every** item, discovery + chunked verify requests, and refuses without privacy acknowledgement.
 3. Unit tests cover:
    * Fingerprint golden cases in §6.1.
    * Reconciliation: `is_new` → durable `open` same run; persisting open; verify resolve; regression reopen; `accepted_risk` suppression; verify/discovery conflicts → `needs_human`.
    * Fuzzy dedupe overlap definition.
    * `refusal` / malformed JSON / truncation → incomplete, no crash.
    * `fail_on_new_severity` and `fail_on_incomplete` exit codes on `collect`/`run` only.
-4. Sample `.github/workflows/moral.yml` with weekly submit, **2-hourly collect**, `concurrency`, artifact/orphan-branch path for public repos, and secret scoping.
+   * Results shipping: public repo refuses `git_default_branch`; configured destinations are honored.
+4. Sample `.github/workflows/moral.yml` with weekly submit, **2-hourly collect**, `concurrency`, and shipping via configurable destinations (orphan branch / artifacts — not default branch when public).
 5. CLI triage: `list`, `show`, `accept`, `unaccept`, `reopen`.
 6. Pydantic models for discovery/verify envelopes and state file; fixtures in tests.
 )
