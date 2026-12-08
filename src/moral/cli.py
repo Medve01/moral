@@ -22,27 +22,27 @@ from moral.commands import (
 from moral.config import load_config
 
 
-def _add_common(sp: argparse.ArgumentParser) -> None:
-    sp.add_argument("--config", default="moral.yaml", help="Path to moral.yaml")
-    sp.add_argument("--root", default=".", help="Repository root (default: cwd)")
+def _common_parent() -> argparse.ArgumentParser:
+    """Shared --config/--root for every subcommand (spec: flags after the verb)."""
+    parent = argparse.ArgumentParser(add_help=False)
+    parent.add_argument("--config", default="moral.yaml", help="Path to moral.yaml")
+    parent.add_argument("--root", default=".", help="Repository root (default: cwd)")
+    return parent
 
 
 def build_parser() -> argparse.ArgumentParser:
+    common = _common_parent()
     p = argparse.ArgumentParser(
         prog="moral",
         description="Periodic whole-repository security reviews via Anthropic Message Batches",
     )
     p.add_argument("--version", action="version", version=f"moral {__version__}")
-    # Also accept globals before the subcommand
-    _add_common(p)
 
     sub = p.add_subparsers(dest="command", required=True)
 
-    sp_pack = sub.add_parser("pack", help="Pack repo and print token estimate")
-    _add_common(sp_pack)
+    sub.add_parser("pack", help="Pack repo and print token estimate", parents=[common])
 
-    sp_submit = sub.add_parser("submit", help="Pack and submit Message Batch")
-    _add_common(sp_submit)
+    sp_submit = sub.add_parser("submit", help="Pack and submit Message Batch", parents=[common])
     sp_submit.add_argument("--force", action="store_true", help="Abandon existing pending_batch in state")
     sp_submit.add_argument(
         "--i-understand-code-leaves-this-machine",
@@ -56,13 +56,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Build batch JSONL without calling Anthropic",
     )
 
-    sp_collect = sub.add_parser("collect", help="Collect pending batch results")
-    _add_common(sp_collect)
+    sp_collect = sub.add_parser("collect", help="Collect pending batch results", parents=[common])
     sp_collect.add_argument("--wait", action="store_true", help="Poll until ended or timeout")
     sp_collect.add_argument("--timeout", type=int, default=None, help="Seconds (default from config)")
 
-    sp_run = sub.add_parser("run", help="submit + collect --wait")
-    _add_common(sp_run)
+    sp_run = sub.add_parser("run", help="submit + collect --wait", parents=[common])
     sp_run.add_argument("--timeout", type=int, default=None)
     sp_run.add_argument("--force", action="store_true")
     sp_run.add_argument(
@@ -71,29 +69,24 @@ def build_parser() -> argparse.ArgumentParser:
         dest="i_understand",
     )
 
-    sp_list = sub.add_parser("list", help="List findings")
-    _add_common(sp_list)
+    sp_list = sub.add_parser("list", help="List findings", parents=[common])
     sp_list.add_argument(
         "--status",
         default="open",
         choices=["open", "resolved", "accepted_risk", "all"],
     )
 
-    sp_show = sub.add_parser("show", help="Show one finding")
-    _add_common(sp_show)
+    sp_show = sub.add_parser("show", help="Show one finding", parents=[common])
     sp_show.add_argument("finding_id")
 
-    sp_accept = sub.add_parser("accept", help="Mark finding accepted_risk")
-    _add_common(sp_accept)
+    sp_accept = sub.add_parser("accept", help="Mark finding accepted_risk", parents=[common])
     sp_accept.add_argument("finding_id")
     sp_accept.add_argument("--reason", required=True)
 
-    sp_unaccept = sub.add_parser("unaccept", help="Move accepted_risk back to open")
-    _add_common(sp_unaccept)
+    sp_unaccept = sub.add_parser("unaccept", help="Move accepted_risk back to open", parents=[common])
     sp_unaccept.add_argument("finding_id")
 
-    sp_reopen = sub.add_parser("reopen", help="Reopen a resolved finding")
-    _add_common(sp_reopen)
+    sp_reopen = sub.add_parser("reopen", help="Reopen a resolved finding", parents=[common])
     sp_reopen.add_argument("finding_id")
 
     return p
