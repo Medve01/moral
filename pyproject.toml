@@ -28,4 +28,6 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+# Include repo root so `from tests.conftest ...` works under the pytest
+# console script (cwd is not always on sys.path the way `python -m pytest` is).
+pythonpath = ["src", "."]
