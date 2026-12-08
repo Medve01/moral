@@ -22,4 +22,4 @@ jobs:
 
       - name: Run pytest
         # Hermetic: no ANTHROPIC_API_KEY / secrets — suite is fully mocked
-        run: pytest
+        run: python -m pytest
