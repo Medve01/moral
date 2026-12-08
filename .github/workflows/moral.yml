@@ -1,0 +1,107 @@
+# moral — weekly submit + 2-hourly collect (≤24h Message Batches SLA)
+name: moral
+
+on:
+  schedule:
+    # Weekly submit — Monday 02:00 UTC
+    - cron: "0 2 * * 1"
+    # Collect every 2 hours
+    - cron: "0 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "submit | collect"
+        required: true
+        default: "collect"
+        type: choice
+        options:
+          - submit
+          - collect
+
+concurrency:
+  group: moral
+  cancel-in-progress: false
+
+permissions:
+  contents: write # needed for git_orphan_branch commits; tighten if using artifacts-only
+  actions: write
+
+jobs:
+  decide:
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+    steps:
+      - id: mode
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "mode=${{ inputs.action }}" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.event.schedule }}" == "0 2 * * 1" ]]; then
+            echo "mode=submit" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=collect" >> "$GITHUB_OUTPUT"
+          fi
+
+  moral:
+    needs: decide
+    runs-on: ubuntu-latest
+    # Prefer environment protection for ANTHROPIC_API_KEY when available
+    # environment: moral
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install moral
+        run: pip install -e .
+
+      - name: Restore moral state (orphan branch)
+        continue-on-error: true
+        run: |
+          git fetch origin moral/state:moral/state || true
+          if git rev-parse --verify moral/state >/dev/null 2>&1; then
+            git checkout moral/state -- .moral/state.json .moral/reports 2>/dev/null || true
+            git checkout - || true
+          fi
+
+      - name: Detect public repo
+        run: |
+          if [[ "${{ github.event.repository.private }}" == "true" ]]; then
+            echo "MORAL_REPO_PRIVATE=true" >> "$GITHUB_ENV"
+          else
+            echo "MORAL_REPO_PRIVATE=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Submit
+        if: needs.decide.outputs.mode == 'submit'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: moral submit --i-understand-code-leaves-this-machine
+
+      - name: Collect
+        if: needs.decide.outputs.mode == 'collect'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: moral collect
+
+      - name: Upload CI artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: moral-results
+          path: .moral/ci-artifact
+          if-no-files-found: ignore
+
+      - name: Push orphan branch (if present)
+        if: success()
+        run: |
+          if git rev-parse --verify moral/state >/dev/null 2>&1; then
+            git push origin moral/state || true
+          fi

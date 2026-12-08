@@ -1,0 +1,345 @@
+"""Command implementations for the moral CLI."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+from moral.batch import (
+    build_batch_requests,
+    collect_batch_results,
+    dump_request_jsonl,
+    get_batch_status,
+    pending_age_hours,
+    submit_batch,
+    wait_for_batch,
+)
+from moral.config import MoralConfig, load_config
+from moral.gitutil import git_commit_sha, git_repo_name
+from moral.pack import pack_repository, refine_token_count
+from moral.reconcile import reconcile, should_fail
+from moral.report import render_report, write_reports
+from moral.results import ResultsShippingError, ship_results
+from moral.schemas import RunSummary, utc_now_iso
+from moral.state import load_state, save_state, state_lock
+
+
+class CommandError(RuntimeError):
+    def __init__(self, message: str, exit_code: int = 1):
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+def _privacy_ok(config: MoralConfig, i_understand: bool) -> bool:
+    return bool(config.privacy.acknowledge_anthropic_upload or i_understand)
+
+
+def cmd_pack(root: Path, config: MoralConfig) -> int:
+    pack = pack_repository(root, config)
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    base_url = os.environ.get("ANTHROPIC_BASE_URL")
+    pack = refine_token_count(pack, api_key, config.model, base_url)
+
+    print(f"Packed {len(pack.files)} files (skipped {len(pack.skipped)}):")
+    for f in pack.files:
+        flag = " [redacted]" if f.redacted else ""
+        print(f"  {f.path}{flag}")
+    if pack.skipped:
+        print("Skipped:")
+        for s in pack.skipped[:50]:
+            print(f"  {s}")
+        if len(pack.skipped) > 50:
+            print(f"  ... and {len(pack.skipped) - 50} more")
+
+    label = "tokens" if pack.token_source == "count_tokens" else "tokens (estimate)"
+    print(f"Token count ({pack.token_source}): {pack.token_estimate} {label}")
+    print(f"Budget max_input_tokens: {config.context.max_input_tokens}")
+
+    if pack.token_estimate > config.context.max_input_tokens:
+        print("ERROR: packed context exceeds max_input_tokens", file=sys.stderr)
+        return 2
+    return 0
+
+
+def cmd_submit(
+    root: Path,
+    config: MoralConfig,
+    *,
+    force: bool = False,
+    i_understand: bool = False,
+    dry_run: bool = False,
+) -> int:
+    if not _privacy_ok(config, i_understand):
+        raise CommandError(
+            "Privacy gate: set privacy.acknowledge_anthropic_upload: true in moral.yaml "
+            "or pass --i-understand-code-leaves-this-machine",
+            exit_code=1,
+        )
+
+    with state_lock(config.state.path):
+        state = load_state(root / config.state.path)
+        if state.pending_batch is not None and not force:
+            raise CommandError(
+                f"pending_batch already set ({state.pending_batch.batch_id}). "
+                "Use --force to abandon it in state (Anthropic may still bill/complete it).",
+                exit_code=1,
+            )
+        if state.pending_batch is not None and force:
+            print(
+                f"WARNING: abandoning in-flight batch {state.pending_batch.batch_id} in state "
+                "(no API cancel in v1; Anthropic may still bill/complete it).",
+                file=sys.stderr,
+            )
+
+        pack = pack_repository(root, config)
+        api_key = os.environ.get("ANTHROPIC_API_KEY")
+        base_url = os.environ.get("ANTHROPIC_BASE_URL")
+        pack = refine_token_count(pack, api_key, config.model, base_url)
+        if pack.token_estimate > config.context.max_input_tokens:
+            raise CommandError("packed context exceeds max_input_tokens", exit_code=2)
+
+        requests = build_batch_requests(packed_text=pack.packed_text, config=config, state=state)
+        commit = git_commit_sha(root)
+        dump_path = root / ".moral" / "last_batch_requests.jsonl"
+        dump_request_jsonl(requests, dump_path)
+        print(f"Prepared {len(requests)} batch requests → {dump_path}")
+
+        if dry_run:
+            print("dry-run: not submitting to Anthropic")
+            return 0
+
+        if not api_key:
+            raise CommandError("ANTHROPIC_API_KEY is required for submit", exit_code=1)
+
+        batch_id = submit_batch(requests, api_key=api_key, base_url=base_url)
+        from moral.schemas import PendingBatch
+
+        state.pending_batch = PendingBatch(
+            batch_id=batch_id,
+            commit_sha=commit,
+            submitted_at=utc_now_iso(),
+            verify_request_count=sum(1 for r in requests if r.kind == "verify"),
+            discovery_pass_ids=[r.pass_id for r in requests if r.kind == "discovery"],
+        )
+        # Persist request specs metadata for collect parsing (custom_id mapping is enough)
+        meta = root / ".moral" / "pending_requests.json"
+        meta.parent.mkdir(parents=True, exist_ok=True)
+        import json
+
+        meta.write_text(
+            json.dumps(
+                [{"custom_id": r.custom_id, "pass_id": r.pass_id, "kind": r.kind} for r in requests],
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        save_state(root / config.state.path, state, config.state.runs_retention)
+        print(f"Submitted batch {batch_id} for commit {commit}")
+        return 0
+
+
+def _finish_collect(
+    root: Path,
+    config: MoralConfig,
+    state,
+    *,
+    wait: bool,
+    timeout: int,
+) -> int:
+    pending = state.pending_batch
+    assert pending is not None
+
+    age = pending_age_hours(pending)
+    if age > config.collect.max_pending_age_hours:
+        print(
+            f"ERROR: pending batch {pending.batch_id} older than "
+            f"{config.collect.max_pending_age_hours}h ({age:.1f}h) — marking failed",
+            file=sys.stderr,
+        )
+        state.pending_batch = None
+        save_state(root / config.state.path, state, config.state.runs_retention)
+        return 1
+
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    if not api_key:
+        raise CommandError("ANTHROPIC_API_KEY is required for collect", exit_code=1)
+
+    from moral.batch import get_client
+
+    client = get_client(api_key)
+
+    def _status(batch) -> str:
+        return getattr(batch, "processing_status", None) or (
+            batch.get("processing_status") if isinstance(batch, dict) else "unknown"
+        )
+
+    if wait:
+        try:
+            batch = wait_for_batch(
+                pending.batch_id,
+                poll_interval=config.collect.poll_interval_seconds,
+                timeout=timeout,
+                client=client,
+                on_poll=lambda b: print(f"batch {pending.batch_id}: {_status(b)}"),
+            )
+        except TimeoutError as e:
+            raise CommandError(str(e), exit_code=1) from e
+    else:
+        batch = get_batch_status(pending.batch_id, client=client)
+        status = _status(batch)
+        if status != "ended":
+            print(f"still pending: batch {pending.batch_id} status={status}")
+            return 0
+
+    # Ended → download, reconcile, report
+    raw_dir = root / ".moral" / "raw"
+    pass_results, usage = collect_batch_results(
+        pending.batch_id,
+        request_specs=None,
+        config=config,
+        client=client,
+        raw_dir=raw_dir,
+    )
+    now = utc_now_iso()
+    rr = reconcile(state, pass_results, config, pending.commit_sha, now=now)
+    report_md = render_report(
+        repo_name=git_repo_name(root),
+        commit_sha=pending.commit_sha,
+        completed_at=now,
+        model=config.model,
+        reconcile_result=rr,
+        usage=usage,
+        config=config,
+    )
+    write_reports(
+        report_md,
+        root / config.reporting.output_dir,
+        pending.commit_sha,
+        now,
+        config.state.reports_retention_days,
+    )
+    run = RunSummary(
+        run_id=f"{now[:10]}-{pending.commit_sha[:7]}",
+        commit_sha=pending.commit_sha,
+        batch_id=pending.batch_id,
+        completed_at=now,
+        counts=rr.counts,
+        incomplete_passes=rr.incomplete_passes,
+        usage=usage,
+    )
+    rr.state.runs.append(run)
+    rr.state.pending_batch = None
+    save_state(root / config.state.path, rr.state, config.state.runs_retention)
+
+    try:
+        ship_results(root, config)
+    except ResultsShippingError as e:
+        print(f"ERROR shipping results: {e}", file=sys.stderr)
+        return 1
+
+    print(f"Reconciled run {run.run_id}: {rr.counts.model_dump()}")
+    fail, reason = should_fail(rr, config)
+    if fail:
+        print(f"fail_on triggered: {reason}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_collect(
+    root: Path,
+    config: MoralConfig,
+    *,
+    wait: bool = False,
+    timeout: int | None = None,
+) -> int:
+    timeout = timeout if timeout is not None else config.collect.timeout_seconds
+    with state_lock(config.state.path):
+        state = load_state(root / config.state.path)
+        if state.pending_batch is None:
+            print("No pending_batch — nothing to collect")
+            return 0
+        return _finish_collect(root, config, state, wait=wait, timeout=timeout)
+
+
+def cmd_run(
+    root: Path,
+    config: MoralConfig,
+    *,
+    timeout: int | None = None,
+    force: bool = False,
+    i_understand: bool = False,
+) -> int:
+    rc = cmd_submit(root, config, force=force, i_understand=i_understand)
+    if rc != 0:
+        return rc
+    return cmd_collect(root, config, wait=True, timeout=timeout)
+
+
+def cmd_list(root: Path, config: MoralConfig, status: str = "open") -> int:
+    state = load_state(root / config.state.path)
+    for fid, rec in sorted(state.findings.items()):
+        if status != "all" and rec.status != status:
+            continue
+        d = rec.data
+        print(
+            f"{fid}\t{rec.status}\t{d.severity}\t{d.title}\t{d.file_path}:{d.line_range or '?'}"
+        )
+    return 0
+
+
+def cmd_show(root: Path, config: MoralConfig, finding_id: str) -> int:
+    state = load_state(root / config.state.path)
+    rec = state.findings.get(finding_id)
+    if not rec:
+        raise CommandError(f"Unknown finding id: {finding_id}")
+    import json
+
+    print(json.dumps(rec.model_dump(mode="json"), indent=2))
+    return 0
+
+
+def cmd_accept(root: Path, config: MoralConfig, finding_id: str, reason: str) -> int:
+    with state_lock(config.state.path):
+        state = load_state(root / config.state.path)
+        rec = state.findings.get(finding_id)
+        if not rec:
+            raise CommandError(f"Unknown finding id: {finding_id}")
+        if not reason.strip():
+            raise CommandError("--reason is required")
+        rec.status = "accepted_risk"
+        rec.accepted_risk_reason = reason.strip()
+        save_state(root / config.state.path, state, config.state.runs_retention)
+        print(f"{finding_id} → accepted_risk")
+        return 0
+
+
+def cmd_unaccept(root: Path, config: MoralConfig, finding_id: str) -> int:
+    with state_lock(config.state.path):
+        state = load_state(root / config.state.path)
+        rec = state.findings.get(finding_id)
+        if not rec:
+            raise CommandError(f"Unknown finding id: {finding_id}")
+        if rec.status != "accepted_risk":
+            raise CommandError(f"{finding_id} is not accepted_risk (status={rec.status})")
+        rec.status = "open"
+        rec.accepted_risk_reason = None
+        save_state(root / config.state.path, state, config.state.runs_retention)
+        print(f"{finding_id} → open (unaccepted)")
+        return 0
+
+
+def cmd_reopen(root: Path, config: MoralConfig, finding_id: str) -> int:
+    with state_lock(config.state.path):
+        state = load_state(root / config.state.path)
+        rec = state.findings.get(finding_id)
+        if not rec:
+            raise CommandError(f"Unknown finding id: {finding_id}")
+        if rec.status != "resolved":
+            raise CommandError(f"{finding_id} is not resolved (status={rec.status})")
+        rec.status = "open"
+        rec.resolved_at = None
+        rec.resolved_commit = None
+        save_state(root / config.state.path, state, config.state.runs_retention)
+        print(f"{finding_id} → open (reopened)")
+        return 0

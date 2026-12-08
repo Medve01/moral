@@ -1,0 +1,70 @@
+model: "claude-fable-5-2"
+effort: "medium"
+max_tokens: 32000
+
+privacy:
+  acknowledge_anthropic_upload: false
+
+context:
+  include: []
+  exclude:
+    - "**/*.test.*"
+    - "**/*.spec.*"
+    - "**/node_modules/**"
+    - "**/*.lock"
+    - "**/dist/**"
+    - "**/.env*"
+    - "**/.moral/**"
+  max_input_tokens: 300000
+  packer: "builtin"
+
+passes:
+  - id: "auth_access"
+    name: "Authentication, Authorization & IDOR"
+    enabled: true
+  - id: "injection_input"
+    name: "Injection, XSS, SSRF & Input Validation"
+    enabled: true
+  - id: "crypto_secrets"
+    name: "Cryptography, Secrets & Session Management"
+    enabled: true
+  - id: "logic_infra"
+    name: "Business Logic, Race Conditions & IaC/Config"
+    enabled: true
+
+reporting:
+  output_dir: ".moral/reports"
+  min_confidence: "medium"
+  fail_on_new_severity: "high"
+  fail_on_incomplete: true
+  max_findings_per_pass: 40
+
+results:
+  public_repo: true
+  allow_default_branch_on_public: false
+  destinations:
+    - git_orphan_branch
+    - ci_artifacts
+  git:
+    orphan_branch: "moral/state"
+  remote:
+    bucket: ""
+    prefix: "moral/"
+    encrypt: false
+    encryption: "age"
+
+collect:
+  poll_interval_seconds: 60
+  timeout_seconds: 86400
+  max_pending_age_hours: 24
+
+state:
+  path: ".moral/state.json"
+  runs_retention: 50
+  reports_retention_days: 90
+
+verify:
+  max_findings_per_request: 30
+
+cache:
+  ttl: "1h"
