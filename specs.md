@@ -6,6 +6,7 @@
 
 **Changelog (2026-12-09):**
 - Opt-in **agentic** review mode (`mode: agentic` / `--agentic`): live Messages API with `list_files` / `read_file` / `submit_*` tools instead of one-shot pack → Message Batches. Same fingerprint/reconcile/report/state pipeline. Default remains `mode: batch`.
+- Prompt caching knobs: `cache.enabled` (default true) + `cache.ttl` (`5m` \| `1h`, default `1h`). Batch marks the shared packed-codebase block; agentic marks tools + system/allowlist and uses top-level automatic caching across tool-loop turns. Usage logs `cache_creation_tokens` / `cache_read_tokens`.
 
 ---
 
@@ -207,8 +208,9 @@ state:
 verify:
   max_findings_per_request: 30 # chunk open findings across multiple verify requests in the same batch if needed
 
-# Prompt-cache TTL on the shared codebase block (Batches recommend 1h).
+# Prompt caching (Messages + Message Batches). Defaults on.
 cache:
+  enabled: true
   ttl: "1h" # 5m | 1h → cache_control: {type: ephemeral, ttl: ...}
 
 # Only used when mode is agentic (or --agentic).
@@ -243,15 +245,23 @@ Sources checked 2026-12-08 (Claude platform docs). moral v1 **shall** use these 
 
 ### Prompt Caching (Cost Optimization)
 
-All requests in a single batch share the same packed codebase. Structure each request’s content so the repository payload is a shared prefix block with:
+Controlled by `cache.enabled` (default **true**) and `cache.ttl` (`5m` \| `1h`, default **`1h`**). When disabled, moral omits all `cache_control` fields.
+
+**Batch / one-shot:** All requests in a single batch share the same packed codebase. Structure each request’s content so the repository payload is a shared prefix block with:
 
 ```json
 "cache_control": {"type": "ephemeral", "ttl": "1h"}
 ```
 
-(`ttl` from `cache.ttl` in config; default `1h` for Batches). Then append pass-specific instructions **after** the cached prefix, identically across discovery and verify items.
+(`ttl` from `cache.ttl`). Then append pass-specific instructions **after** the cached prefix, identically across discovery and verify items. This stacks prompt caching with the Batch API discount **when hits occur**. Hits across concurrently processed batch items are **best-effort** (documented typical range 30–98%).
 
-This stacks prompt caching with the Batch API discount **when hits occur**. Hits across concurrently processed batch items are **best-effort** (documented typical range 30–98%); moral must log observed cache usage per run and price estimates should show a range or “assuming cache hit rate X%” rather than assuming full cross-item reuse.
+**Agentic tool loop:** Cache the stable prefix across turns so re-reads are cheaper:
+
+1. `cache_control` on the **last tool** definition (tools prefix).
+2. System as content blocks: auditor instructions + allowlisted paths, with `cache_control` on the last system block.
+3. Top-level request `cache_control` for **automatic** caching as the multi-turn tool conversation grows.
+
+moral must log observed `cache_creation_tokens` / `cache_read_tokens` per run (stdout usage line + report + `state.runs[].usage`); price estimates should treat batch cross-item hits as probabilistic, not 100%.
 
 ### Multi-Pass Design
 
@@ -583,7 +593,7 @@ Local cron equivalent: submit weekly; `moral collect` every 2h.
 ## 13. Acceptance Criteria for the Coding Agent
 
 1. `moral pack` runs offline with heuristic estimate (or `count_tokens` if key present), respects `.gitignore` + config excludes + secrets policy, prints file list + estimate; exits 2 if over `max_input_tokens`.
-2. `moral submit` produces valid Anthropic Message Batches requests with model `claude-fable-5-2`, `output_config.effort` from config, `cache_control: {type: ephemeral, ttl}` on the shared codebase block in **every** item, discovery + chunked verify requests, and refuses without privacy acknowledgement.
+2. `moral submit` produces valid Anthropic Message Batches requests with model `claude-fable-5-2`, `output_config.effort` from config, `cache_control: {type: ephemeral, ttl}` on the shared codebase block in **every** item when `cache.enabled` (omitted when disabled), discovery + chunked verify requests, and refuses without privacy acknowledgement. Agentic requests similarly attach `cache_control` to tools/system/top-level when enabled.
 3. Unit tests cover:
    * Fingerprint golden cases in §6.1.
    * Reconciliation: `is_new` → durable `open` same run; persisting open; verify resolve; regression reopen; `accepted_risk` suppression; verify/discovery conflicts → `needs_human`.

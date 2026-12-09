@@ -70,10 +70,24 @@ moral collect
 
 **Cost warning:** Agentic uses the **live Messages API** (no Message Batches discount). Expect higher token spend and longer wall-clock time than batch mode. Privacy acknowledgement is still required for live runs.
 
+### Prompt caching
+
+Anthropic [prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) is **on by default** (`cache.enabled: true`, `cache.ttl: "1h"`):
+
+| Path | What is cached |
+| --- | --- |
+| **Batch** | Identical packed-codebase block on every batch item (`cache_control: ephemeral` + TTL). Cross-item hits are best-effort. |
+| **Agentic** | Stable tools + system + allowlist prefix across tool-loop turns, plus top-level automatic caching as the conversation grows. |
+
+Runs log `cache_creation` / `cache_read` token counts in usage (report + stdout). Set `cache.enabled: false` to omit breakpoints; use `ttl: "5m"` only when you intentionally want the shorter lifetime.
+
 Config (`moral.yaml`):
 
 ```yaml
 mode: agentic   # or keep mode: batch and pass --agentic on the CLI
+cache:
+  enabled: true
+  ttl: "1h"     # 5m | 1h
 agentic:
   max_turns: 40
   max_files_read: 100

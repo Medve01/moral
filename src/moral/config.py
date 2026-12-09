@@ -117,7 +117,20 @@ class VerifyConfig(BaseModel):
 
 
 class CacheConfig(BaseModel):
+    """Anthropic prompt-cache settings (Messages + Message Batches).
+
+    Defaults on: shared prefixes get ``cache_control: {type: ephemeral, ttl}``.
+    Set ``enabled: false`` to omit breakpoints (useful for debugging).
+    """
+
+    enabled: bool = True
     ttl: CacheTtl = "1h"
+
+    def control(self) -> dict[str, str] | None:
+        """Return a ``cache_control`` object, or ``None`` when caching is off."""
+        if not self.enabled:
+            return None
+        return {"type": "ephemeral", "ttl": self.ttl}
 
 
 class AgenticConfig(BaseModel):

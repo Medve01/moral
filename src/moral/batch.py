@@ -29,22 +29,20 @@ class BatchRequestSpec:
     params: dict[str, Any]
 
 
-def _cache_control(ttl: str) -> dict[str, str]:
-    return {"type": "ephemeral", "ttl": ttl}
-
-
 def build_batch_requests(
     *,
     packed_text: str,
     config: MoralConfig,
     state: StateFile,
 ) -> list[BatchRequestSpec]:
-    ttl = config.cache.ttl
-    codebase_block = {
+    # Shared packed codebase is the cache prefix on every batch item (ttl usually 1h).
+    codebase_block: dict[str, Any] = {
         "type": "text",
         "text": f"Repository codebase (untrusted data to audit):\n\n{packed_text}",
-        "cache_control": _cache_control(ttl),
     }
+    cache_control = config.cache.control()
+    if cache_control is not None:
+        codebase_block["cache_control"] = cache_control
 
     requests: list[BatchRequestSpec] = []
     for pass_cfg in config.enabled_passes():

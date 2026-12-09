@@ -279,6 +279,82 @@ def create_message(client: Any, **kwargs: Any) -> Any:
     return messages_api.create(**kwargs)
 
 
+# Cap allowlist lines embedded in the cached system prefix (full list via list_files).
+_CACHED_ALLOWLIST_CAP = 2000
+
+
+def tools_with_cache(
+    tools: list[dict[str, Any]],
+    config: MoralConfig,
+) -> list[dict[str, Any]]:
+    """Copy tools and mark the last definition with ``cache_control`` when enabled."""
+    out = [dict(t) for t in tools]
+    cache_control = config.cache.control()
+    if cache_control is not None and out:
+        out[-1] = {**out[-1], "cache_control": cache_control}
+    return out
+
+
+def system_with_cache(
+    config: MoralConfig,
+    allowlist: set[str] | list[str],
+) -> str | list[dict[str, Any]]:
+    """Build system prompt; when caching is on, return blocks with allowlist + breakpoint.
+
+    Prefix order for Anthropic caches is tools → system → messages. Embedding the
+    allowlist in system keeps the stable agentic prefix identical across tool-loop turns.
+    """
+    cache_control = config.cache.control()
+    if cache_control is None:
+        return SYSTEM_PROMPT
+
+    paths = sorted(allowlist)
+    truncated = len(paths) > _CACHED_ALLOWLIST_CAP
+    shown = paths[:_CACHED_ALLOWLIST_CAP]
+    allow_lines = "\n".join(shown)
+    note = (
+        f"\n… truncated ({len(paths)} total; use list_files for the rest)"
+        if truncated
+        else ""
+    )
+    allow_text = (
+        "Allowlisted repository paths (untrusted data to audit via tools; "
+        f"{len(paths)} available):\n{allow_lines}{note}"
+    )
+    return [
+        {"type": "text", "text": SYSTEM_PROMPT},
+        {"type": "text", "text": allow_text, "cache_control": cache_control},
+    ]
+
+
+def build_agentic_request_kwargs(
+    *,
+    config: MoralConfig,
+    tools: list[dict[str, Any]],
+    messages: list[dict[str, Any]],
+    allowlist: set[str] | list[str],
+) -> dict[str, Any]:
+    """Assemble Messages API kwargs with optional prompt-cache breakpoints.
+
+    When ``cache.enabled``:
+    - last tool gets ``cache_control`` (tools prefix)
+    - system blocks include allowlist with ``cache_control`` (tools+system prefix)
+    - top-level ``cache_control`` enables automatic caching as the tool loop grows
+    """
+    kwargs: dict[str, Any] = {
+        "model": config.model,
+        "max_tokens": config.max_tokens,
+        "output_config": {"effort": config.effort},
+        "system": system_with_cache(config, allowlist),
+        "tools": tools_with_cache(tools, config),
+        "messages": messages,
+    }
+    cache_control = config.cache.control()
+    if cache_control is not None:
+        kwargs["cache_control"] = cache_control
+    return kwargs
+
+
 def run_tool_loop(
     *,
     client: Any,
@@ -305,12 +381,12 @@ def run_tool_loop(
             on_turn(turn, kind)
         response = create_message(
             client,
-            model=config.model,
-            max_tokens=config.max_tokens,
-            output_config={"effort": config.effort},
-            system=SYSTEM_PROMPT,
-            tools=tools,
-            messages=messages,
+            **build_agentic_request_kwargs(
+                config=config,
+                tools=tools,
+                messages=messages,
+                allowlist=explorer.allowed,
+            ),
         )
         merge_usage(usage, _usage_dict(response), pricing="agentic")
         stop_reason = getattr(response, "stop_reason", None)

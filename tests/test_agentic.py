@@ -12,6 +12,7 @@ import yaml
 
 from moral.agentic import (
     RepoExplorer,
+    build_agentic_request_kwargs,
     create_message,
     run_agentic_review,
     run_tool_loop,
@@ -19,6 +20,7 @@ from moral.agentic import (
 from moral.cli import build_parser, main
 from moral.commands import CommandError, cmd_agentic, cmd_pack, cmd_run, cmd_submit
 from moral.config import MoralConfig, load_config
+from moral.prompts import SYSTEM_PROMPT
 from moral.state import load_state
 from tests.conftest import make_finding
 
@@ -216,6 +218,83 @@ class TestAgenticLoopMocked:
         # Prefer stream path (SDK long-request requirement for high max_tokens).
         assert len(client.stream_calls) == 3
         assert client.create_calls == []
+
+    def test_tool_loop_request_bodies_include_cache_control(self, repo: Path):
+        cfg = _agentic_cfg()
+        cfg.cache.enabled = True
+        cfg.cache.ttl = "1h"
+        finding = make_finding().model_dump(mode="json")
+        client = ScriptedMessagesClient(
+            [
+                _tool_use_msg("list_files", {}, "t1"),
+                _tool_use_msg("submit_findings", {"findings": [finding]}, "t2"),
+            ]
+        )
+        explorer = RepoExplorer(root=repo, config=cfg)
+        from moral.agentic import _discovery_tools
+
+        submitted, _stop, _text, _usage = run_tool_loop(
+            client=client,
+            config=cfg,
+            explorer=explorer,
+            kind="discovery",
+            user_prompt="audit",
+            tools=_discovery_tools(),
+        )
+        assert submitted is not None
+        expected = {"type": "ephemeral", "ttl": "1h"}
+        assert len(client.calls) == 2
+        for call in client.calls:
+            assert call["cache_control"] == expected
+            assert call["tools"][-1]["cache_control"] == expected
+            system = call["system"]
+            assert isinstance(system, list)
+            assert system[-1]["cache_control"] == expected
+            assert "Allowlisted repository paths" in system[-1]["text"]
+            # Stable prefix identical across turns (allowlist + tools + system).
+            assert call["tools"] == client.calls[0]["tools"]
+            assert call["system"] == client.calls[0]["system"]
+
+    def test_tool_loop_omits_cache_control_when_disabled(self, repo: Path):
+        cfg = _agentic_cfg()
+        cfg.cache.enabled = False
+        finding = make_finding().model_dump(mode="json")
+        client = ScriptedMessagesClient(
+            [_tool_use_msg("submit_findings", {"findings": [finding]}, "t1")]
+        )
+        explorer = RepoExplorer(root=repo, config=cfg)
+        from moral.agentic import _discovery_tools
+
+        run_tool_loop(
+            client=client,
+            config=cfg,
+            explorer=explorer,
+            kind="discovery",
+            user_prompt="audit",
+            tools=_discovery_tools(),
+        )
+        call = client.calls[0]
+        assert "cache_control" not in call
+        assert all("cache_control" not in t for t in call["tools"])
+        assert call["system"] == SYSTEM_PROMPT
+
+    def test_build_agentic_request_kwargs_helpers(self):
+        cfg = MoralConfig()
+        cfg.cache.enabled = True
+        cfg.cache.ttl = "1h"
+        tools = [{"name": "a", "input_schema": {}}, {"name": "b", "input_schema": {}}]
+        kwargs = build_agentic_request_kwargs(
+            config=cfg,
+            tools=tools,
+            messages=[{"role": "user", "content": "x"}],
+            allowlist={"src/a.py", "src/b.py"},
+        )
+        expected = {"type": "ephemeral", "ttl": "1h"}
+        assert kwargs["cache_control"] == expected
+        assert kwargs["tools"][-1]["cache_control"] == expected
+        assert "cache_control" not in kwargs["tools"][0]
+        assert kwargs["system"][-1]["cache_control"] == expected
+        assert "src/a.py" in kwargs["system"][-1]["text"]
 
     def test_create_message_streams_when_nonstreaming_would_fail(self, repo: Path):
         """Regression: anthropic SDK raises ValueError on non-streaming high max_tokens."""
