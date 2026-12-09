@@ -20,14 +20,47 @@ Registry publish (PyPI vs git-only) is deferred; personal/local install is enoug
 2. Set privacy acknowledgement (`privacy.acknowledge_anthropic_upload: true` or pass `--i-understand-code-leaves-this-machine`).
 3. Export `ANTHROPIC_API_KEY` (optional for `moral pack` heuristic estimates).
 
+### Wait for results (primary)
+
+Submit a batch, poll until it ends (or hits `collect.max_pending_age_hours` / `--timeout`), then reconcile and write the report:
+
+```bash
+moral run --i-understand-code-leaves-this-machine
+```
+
+Poll interval and default timeout come from `collect` in `moral.yaml` (`poll_interval_seconds`, `timeout_seconds`). Override the wait ceiling with `--timeout`.
+
+### Scan another repo (`--root`)
+
+Install moral once (e.g. from `~/git/moral`); point `--root` at the repository to pack and review. State and reports are written under that root’s `.moral/`.
+
+**Config in the target repo** (default: `<root>/moral.yaml`):
+
+```bash
+moral run --root ~/git/repo-to-scan --i-understand-code-leaves-this-machine
+```
+
+**Config from the moral checkout / cwd** (relative `--config` is resolved from the current working directory):
+
+```bash
+cd ~/git/moral
+moral run --root ~/git/repo-to-scan --config ./moral.yaml --i-understand-code-leaves-this-machine
+```
+
+Absolute `--config` paths work from anywhere. The same `--root` / `--config` flags apply to `pack`, `submit`, `collect`, and triage commands.
+
+### Async submit / collect (cron)
+
+Keep these for scheduled runners that should not block:
+
 ```bash
 moral pack
 moral submit --i-understand-code-leaves-this-machine
-# later / on cron:
+# later / on cron (idempotent; exits 0 while still pending):
 moral collect
-# or blocking:
-moral run --i-understand-code-leaves-this-machine
 ```
+
+`moral collect --wait` is the same blocking poll used by `moral run` after submit. Add `--root` / `--config` when the target is not cwd.
 
 ### Triage
 
