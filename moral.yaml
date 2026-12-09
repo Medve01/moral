@@ -70,7 +70,8 @@ verify:
   max_findings_per_request: 30
 
 cache:
-  ttl: "1h"
+  enabled: true
+  ttl: "1h"  # 5m | 1h — prefer 1h for Batches (items often run >5m apart)
 
 agentic:
   max_turns: 40

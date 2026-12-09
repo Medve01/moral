@@ -65,6 +65,25 @@ class TestConfigLoading:
         assert "auth_access" not in ids
         assert len(ids) == 3
 
+    def test_cache_defaults_and_control(self):
+        cfg = MoralConfig()
+        assert cfg.cache.enabled is True
+        assert cfg.cache.ttl == "1h"
+        assert cfg.cache.control() == {"type": "ephemeral", "ttl": "1h"}
+        cfg.cache.enabled = False
+        assert cfg.cache.control() is None
+
+    def test_cache_yaml_override(self, tmp_path: Path):
+        path = tmp_path / "moral.yaml"
+        path.write_text(
+            yaml.safe_dump({"cache": {"enabled": False, "ttl": "5m"}}),
+            encoding="utf-8",
+        )
+        cfg = load_config(path)
+        assert cfg.cache.enabled is False
+        assert cfg.cache.ttl == "5m"
+        assert cfg.cache.control() is None
+
 
 class TestPrivacyGate:
     def test_submit_refuses_without_ack(self, tmp_path: Path):

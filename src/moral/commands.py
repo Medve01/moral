@@ -116,6 +116,15 @@ def _finalize_pass_results(
         return 1
 
     print(f"Reconciled run {run.run_id}: {rr.counts.model_dump()}")
+    print(
+        "Usage: "
+        f"input={usage.input_tokens} "
+        f"cache_creation={usage.cache_creation_tokens} "
+        f"cache_read={usage.cache_read_tokens} "
+        f"output={usage.output_tokens} "
+        f"est_usd={usage.estimated_cost_usd:.4f}"
+        + (" (prompt cache off)" if not config.cache.enabled else "")
+    )
     fail, reason = should_fail(rr, config)
     if fail:
         print(f"fail_on triggered: {reason}", file=sys.stderr)
