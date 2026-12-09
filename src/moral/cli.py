@@ -22,11 +22,52 @@ from moral.commands import (
 from moral.config import load_config
 
 
+def resolve_paths(
+    *,
+    root_arg: str,
+    config_arg: str | None,
+    cwd: Path | None = None,
+) -> tuple[Path, Path]:
+    """Resolve ``--root`` and ``--config`` for same-repo or cross-repo use.
+
+    - ``--root`` is the repository to pack/scan; state and reports live under it.
+    - Default config (omitted ``--config``): ``<root>/moral.yaml``.
+    - Explicit relative ``--config``: resolved against the process cwd, so a moral
+      checkout can point its own ``moral.yaml`` at another ``--root``.
+    - Absolute ``--config``: used as-is.
+    """
+    cwd = (cwd or Path.cwd()).resolve()
+    root = Path(root_arg).expanduser()
+    if not root.is_absolute():
+        root = cwd / root
+    root = root.resolve()
+
+    if config_arg is None:
+        config_path = root / "moral.yaml"
+    else:
+        config_path = Path(config_arg).expanduser()
+        if not config_path.is_absolute():
+            config_path = cwd / config_path
+        config_path = config_path.resolve()
+    return root, config_path
+
+
 def _common_parent() -> argparse.ArgumentParser:
     """Shared --config/--root for every subcommand (spec: flags after the verb)."""
     parent = argparse.ArgumentParser(add_help=False)
-    parent.add_argument("--config", default="moral.yaml", help="Path to moral.yaml")
-    parent.add_argument("--root", default=".", help="Repository root (default: cwd)")
+    parent.add_argument(
+        "--config",
+        default=None,
+        help=(
+            "Path to moral.yaml. Default: <root>/moral.yaml. "
+            "Relative paths are resolved from the current working directory."
+        ),
+    )
+    parent.add_argument(
+        "--root",
+        default=".",
+        help="Repository root to scan (pack/state/reports); default: cwd",
+    )
     return parent
 
 
@@ -56,17 +97,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="Build batch JSONL without calling Anthropic",
     )
 
-    sp_collect = sub.add_parser("collect", help="Collect pending batch results", parents=[common])
-    sp_collect.add_argument("--wait", action="store_true", help="Poll until ended or timeout")
-    sp_collect.add_argument("--timeout", type=int, default=None, help="Seconds (default from config)")
+    sp_collect = sub.add_parser(
+        "collect",
+        help="Collect pending batch results (cron-friendly without --wait)",
+        parents=[common],
+    )
+    sp_collect.add_argument(
+        "--wait",
+        action="store_true",
+        help="Poll until ended, timeout, or max pending age",
+    )
+    sp_collect.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="Seconds to wait with --wait (default: collect.timeout_seconds)",
+    )
 
-    sp_run = sub.add_parser("run", help="submit + collect --wait", parents=[common])
-    sp_run.add_argument("--timeout", type=int, default=None)
-    sp_run.add_argument("--force", action="store_true")
+    sp_run = sub.add_parser(
+        "run",
+        help="Submit a batch and wait until it ends, then reconcile/report",
+        parents=[common],
+    )
+    sp_run.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="Seconds to wait after submit (default: collect.timeout_seconds)",
+    )
+    sp_run.add_argument("--force", action="store_true", help="Abandon existing pending_batch in state")
     sp_run.add_argument(
         "--i-understand-code-leaves-this-machine",
         action="store_true",
         dest="i_understand",
+        help="Privacy acknowledgement override",
     )
 
     sp_list = sub.add_parser("list", help="List findings", parents=[common])
@@ -96,10 +160,19 @@ def main(argv: list[str] | None = None) -> None:
     argv = argv if argv is not None else sys.argv[1:]
     parser = build_parser()
     args = parser.parse_args(argv)
-    root = Path(args.root).resolve()
-    config_path = Path(args.config)
-    if not config_path.is_absolute():
-        config_path = root / config_path
+    root, config_path = resolve_paths(root_arg=args.root, config_arg=args.config)
+    if not root.is_dir():
+        print(f"ERROR: --root is not a directory: {root}", file=sys.stderr)
+        raise SystemExit(2)
+    if not config_path.exists():
+        print(
+            f"NOTE: no config at {config_path}; using built-in defaults",
+            file=sys.stderr,
+        )
+    else:
+        print(f"config: {config_path}", file=sys.stderr)
+    if root != Path.cwd().resolve():
+        print(f"root: {root}", file=sys.stderr)
     config = load_config(config_path)
 
     try:

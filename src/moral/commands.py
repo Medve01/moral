@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from moral.batch import (
+    BatchWaitAborted,
     build_batch_requests,
     collect_batch_results,
     dump_request_jsonl,
@@ -15,7 +16,7 @@ from moral.batch import (
     submit_batch,
     wait_for_batch,
 )
-from moral.config import MoralConfig, load_config
+from moral.config import MoralConfig
 from moral.gitutil import git_commit_sha, git_repo_name
 from moral.pack import pack_repository, refine_token_count
 from moral.reconcile import reconcile, should_fail
@@ -77,7 +78,7 @@ def cmd_submit(
             exit_code=1,
         )
 
-    with state_lock(config.state.path):
+    with state_lock(root / config.state.path):
         state = load_state(root / config.state.path)
         if state.pending_batch is not None and not force:
             raise CommandError(
@@ -139,60 +140,34 @@ def cmd_submit(
         return 0
 
 
-def _finish_collect(
+def _batch_status(batch) -> str:
+    return getattr(batch, "processing_status", None) or (
+        batch.get("processing_status") if isinstance(batch, dict) else "unknown"
+    )
+
+
+def _clear_expired_pending(root: Path, config: MoralConfig, state, pending) -> int:
+    age = pending_age_hours(pending)
+    print(
+        f"ERROR: pending batch {pending.batch_id} older than "
+        f"{config.collect.max_pending_age_hours}h ({age:.1f}h) — marking failed",
+        file=sys.stderr,
+    )
+    state.pending_batch = None
+    save_state(root / config.state.path, state, config.state.runs_retention)
+    return 1
+
+
+def _reconcile_ended(
     root: Path,
     config: MoralConfig,
     state,
     *,
-    wait: bool,
-    timeout: int,
+    client,
 ) -> int:
     pending = state.pending_batch
     assert pending is not None
 
-    age = pending_age_hours(pending)
-    if age > config.collect.max_pending_age_hours:
-        print(
-            f"ERROR: pending batch {pending.batch_id} older than "
-            f"{config.collect.max_pending_age_hours}h ({age:.1f}h) — marking failed",
-            file=sys.stderr,
-        )
-        state.pending_batch = None
-        save_state(root / config.state.path, state, config.state.runs_retention)
-        return 1
-
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if not api_key:
-        raise CommandError("ANTHROPIC_API_KEY is required for collect", exit_code=1)
-
-    from moral.batch import get_client
-
-    client = get_client(api_key)
-
-    def _status(batch) -> str:
-        return getattr(batch, "processing_status", None) or (
-            batch.get("processing_status") if isinstance(batch, dict) else "unknown"
-        )
-
-    if wait:
-        try:
-            batch = wait_for_batch(
-                pending.batch_id,
-                poll_interval=config.collect.poll_interval_seconds,
-                timeout=timeout,
-                client=client,
-                on_poll=lambda b: print(f"batch {pending.batch_id}: {_status(b)}"),
-            )
-        except TimeoutError as e:
-            raise CommandError(str(e), exit_code=1) from e
-    else:
-        batch = get_batch_status(pending.batch_id, client=client)
-        status = _status(batch)
-        if status != "ended":
-            print(f"still pending: batch {pending.batch_id} status={status}")
-            return 0
-
-    # Ended → download, reconcile, report
     raw_dir = root / ".moral" / "raw"
     pass_results, usage = collect_batch_results(
         pending.batch_id,
@@ -246,6 +221,63 @@ def _finish_collect(
     return 0
 
 
+def _format_elapsed(seconds: float) -> str:
+    total = int(max(0, seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h{minutes:02d}m{secs:02d}s"
+    if minutes:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def _wait_for_pending_batch(
+    pending,
+    config: MoralConfig,
+    *,
+    timeout: int,
+    client,
+) -> None:
+    poll = config.collect.poll_interval_seconds
+    max_age = config.collect.max_pending_age_hours
+    print(
+        f"Waiting for batch {pending.batch_id}: poll every {poll}s, "
+        f"timeout {timeout}s, max age {max_age}h"
+    )
+
+    def on_poll(_batch, info: dict) -> None:
+        status = info.get("status") or "unknown"
+        elapsed = _format_elapsed(float(info.get("elapsed_seconds") or 0))
+        print(
+            f"batch {pending.batch_id}: status={status} "
+            f"elapsed={elapsed} next_poll={poll}s"
+        )
+
+    def should_abort() -> str | None:
+        age = pending_age_hours(pending)
+        if age > max_age:
+            return (
+                f"pending batch {pending.batch_id} older than "
+                f"{max_age}h ({age:.1f}h) — marking failed"
+            )
+        return None
+
+    try:
+        wait_for_batch(
+            pending.batch_id,
+            poll_interval=poll,
+            timeout=timeout,
+            client=client,
+            on_poll=on_poll,
+            should_abort=should_abort,
+        )
+    except TimeoutError as e:
+        raise CommandError(str(e), exit_code=1) from e
+    except BatchWaitAborted as e:
+        raise CommandError(str(e), exit_code=1) from e
+
+
 def cmd_collect(
     root: Path,
     config: MoralConfig,
@@ -254,12 +286,65 @@ def cmd_collect(
     timeout: int | None = None,
 ) -> int:
     timeout = timeout if timeout is not None else config.collect.timeout_seconds
-    with state_lock(config.state.path):
-        state = load_state(root / config.state.path)
+    state_file = root / config.state.path
+
+    with state_lock(state_file):
+        state = load_state(state_file)
         if state.pending_batch is None:
             print("No pending_batch — nothing to collect")
             return 0
-        return _finish_collect(root, config, state, wait=wait, timeout=timeout)
+        pending = state.pending_batch
+        if pending_age_hours(pending) > config.collect.max_pending_age_hours:
+            return _clear_expired_pending(root, config, state, pending)
+        if not wait:
+            api_key = os.environ.get("ANTHROPIC_API_KEY")
+            if not api_key:
+                raise CommandError("ANTHROPIC_API_KEY is required for collect", exit_code=1)
+            from moral.batch import get_client
+
+            client = get_client(api_key)
+            batch = get_batch_status(pending.batch_id, client=client)
+            status = _batch_status(batch)
+            if status != "ended":
+                print(f"still pending: batch {pending.batch_id} status={status}")
+                return 0
+            return _reconcile_ended(root, config, state, client=client)
+
+    # Blocking wait: release the state lock while polling so cron/collect can observe state.
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    if not api_key:
+        raise CommandError("ANTHROPIC_API_KEY is required for collect", exit_code=1)
+    from moral.batch import get_client
+
+    client = get_client(api_key)
+    try:
+        _wait_for_pending_batch(pending, config, timeout=timeout, client=client)
+    except CommandError as e:
+        if "older than" in str(e):
+            with state_lock(state_file):
+                state = load_state(state_file)
+                if (
+                    state.pending_batch is not None
+                    and state.pending_batch.batch_id == pending.batch_id
+                ):
+                    return _clear_expired_pending(root, config, state, state.pending_batch)
+        raise
+
+    print(f"batch {pending.batch_id}: ended — reconciling")
+    with state_lock(state_file):
+        state = load_state(state_file)
+        if state.pending_batch is None:
+            print("No pending_batch after wait — nothing to reconcile")
+            return 0
+        if state.pending_batch.batch_id != pending.batch_id:
+            print(
+                f"pending_batch changed during wait "
+                f"({pending.batch_id} → {state.pending_batch.batch_id}); not reconciling"
+            )
+            return 0
+        if pending_age_hours(state.pending_batch) > config.collect.max_pending_age_hours:
+            return _clear_expired_pending(root, config, state, state.pending_batch)
+        return _reconcile_ended(root, config, state, client=client)
 
 
 def cmd_run(
@@ -270,6 +355,12 @@ def cmd_run(
     force: bool = False,
     i_understand: bool = False,
 ) -> int:
+    """Submit a batch, then poll until it ends (or max age / timeout) and reconcile."""
+    timeout = timeout if timeout is not None else config.collect.timeout_seconds
+    print(
+        "moral run: submit + wait for results "
+        f"(poll {config.collect.poll_interval_seconds}s, timeout {timeout}s)"
+    )
     rc = cmd_submit(root, config, force=force, i_understand=i_understand)
     if rc != 0:
         return rc
@@ -300,7 +391,7 @@ def cmd_show(root: Path, config: MoralConfig, finding_id: str) -> int:
 
 
 def cmd_accept(root: Path, config: MoralConfig, finding_id: str, reason: str) -> int:
-    with state_lock(config.state.path):
+    with state_lock(root / config.state.path):
         state = load_state(root / config.state.path)
         rec = state.findings.get(finding_id)
         if not rec:
@@ -315,7 +406,7 @@ def cmd_accept(root: Path, config: MoralConfig, finding_id: str, reason: str) ->
 
 
 def cmd_unaccept(root: Path, config: MoralConfig, finding_id: str) -> int:
-    with state_lock(config.state.path):
+    with state_lock(root / config.state.path):
         state = load_state(root / config.state.path)
         rec = state.findings.get(finding_id)
         if not rec:
@@ -330,7 +421,7 @@ def cmd_unaccept(root: Path, config: MoralConfig, finding_id: str) -> int:
 
 
 def cmd_reopen(root: Path, config: MoralConfig, finding_id: str) -> int:
-    with state_lock(config.state.path):
+    with state_lock(root / config.state.path):
         state = load_state(root / config.state.path)
         rec = state.findings.get(finding_id)
         if not rec:

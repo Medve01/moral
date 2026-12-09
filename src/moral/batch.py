@@ -257,28 +257,57 @@ def collect_batch_results(
     return results, usage
 
 
+class BatchWaitAborted(RuntimeError):
+    """Wait loop stopped early (e.g. pending batch exceeded max age)."""
+
+
 def wait_for_batch(
     batch_id: str,
     *,
     poll_interval: int,
     timeout: int,
     client: Any | None = None,
-    on_poll: Callable[[Any], None] | None = None,
+    on_poll: Callable[..., None] | None = None,
+    should_abort: Callable[[], str | None] | None = None,
 ) -> Any:
+    """Poll until ``processing_status == "ended"``, timeout, or ``should_abort``.
+
+    ``on_poll`` may be ``(batch)`` or ``(batch, info)`` where ``info`` includes
+    ``elapsed_seconds``, ``timeout_seconds``, ``status``, and ``poll_interval``.
+    ``should_abort`` returns an error message to stop early, or ``None`` to continue.
+    """
     client = client or get_client()
-    deadline = time.monotonic() + timeout
+    start = time.monotonic()
+    deadline = start + timeout
     while True:
         batch = get_batch_status(batch_id, client=client)
         status = getattr(batch, "processing_status", None) or (
             batch.get("processing_status") if isinstance(batch, dict) else None
         )
+        elapsed = time.monotonic() - start
+        info = {
+            "elapsed_seconds": elapsed,
+            "timeout_seconds": timeout,
+            "status": status,
+            "poll_interval": poll_interval,
+        }
         if on_poll:
-            on_poll(batch)
+            try:
+                on_poll(batch, info)
+            except TypeError:
+                on_poll(batch)
         if status == "ended":
             return batch
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"Batch {batch_id} not ended within {timeout}s (status={status})")
-        time.sleep(poll_interval)
+        if should_abort is not None:
+            reason = should_abort()
+            if reason:
+                raise BatchWaitAborted(reason)
+        now = time.monotonic()
+        if now >= deadline:
+            raise TimeoutError(
+                f"Batch {batch_id} not ended within {timeout}s (status={status})"
+            )
+        time.sleep(min(poll_interval, max(0.0, deadline - now)))
 
 
 def dump_request_jsonl(requests: list[BatchRequestSpec], path: Path) -> None:
