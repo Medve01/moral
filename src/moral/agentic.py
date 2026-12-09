@@ -262,6 +262,23 @@ def _block_field(block: Any, name: str, default: Any = None) -> Any:
     return getattr(block, name, default)
 
 
+def create_message(client: Any, **kwargs: Any) -> Any:
+    """Create a Messages API response compatible with long-running requests.
+
+    The Anthropic SDK refuses non-streaming ``messages.create`` when
+    ``max_tokens`` implies >~10 minutes of work (moral defaults to 32000).
+    Prefer ``messages.stream`` + ``get_final_message()`` so callers still get
+    a full Message with ``content`` / ``tool_use`` / ``usage``. Fall back to
+    ``messages.create`` for test doubles that only stub create.
+    """
+    messages_api = client.messages
+    stream_fn = getattr(messages_api, "stream", None)
+    if callable(stream_fn):
+        with stream_fn(**kwargs) as stream:
+            return stream.get_final_message()
+    return messages_api.create(**kwargs)
+
+
 def run_tool_loop(
     *,
     client: Any,
@@ -286,7 +303,8 @@ def run_tool_loop(
     for turn in range(1, max_turns + 1):
         if on_turn:
             on_turn(turn, kind)
-        response = client.messages.create(
+        response = create_message(
+            client,
             model=config.model,
             max_tokens=config.max_tokens,
             output_config={"effort": config.effort},
