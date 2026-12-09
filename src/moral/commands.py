@@ -16,13 +16,13 @@ from moral.batch import (
     submit_batch,
     wait_for_batch,
 )
-from moral.config import MoralConfig
+from moral.config import MoralConfig, ReviewMode
 from moral.gitutil import git_commit_sha, git_repo_name
 from moral.pack import pack_repository, refine_token_count
 from moral.reconcile import reconcile, should_fail
 from moral.report import render_report, write_reports
 from moral.results import ResultsShippingError, ship_results
-from moral.schemas import RunSummary, utc_now_iso
+from moral.schemas import PassResult, RunSummary, RunUsage, utc_now_iso
 from moral.state import load_state, save_state, state_lock
 
 
@@ -34,6 +34,10 @@ class CommandError(RuntimeError):
 
 def _privacy_ok(config: MoralConfig, i_understand: bool) -> bool:
     return bool(config.privacy.acknowledge_anthropic_upload or i_understand)
+
+
+def _effective_mode(config: MoralConfig, agentic: bool) -> ReviewMode:
+    return "agentic" if agentic or config.mode == "agentic" else "batch"
 
 
 def cmd_pack(root: Path, config: MoralConfig) -> int:
@@ -63,6 +67,151 @@ def cmd_pack(root: Path, config: MoralConfig) -> int:
     return 0
 
 
+def _finalize_pass_results(
+    root: Path,
+    config: MoralConfig,
+    state,
+    *,
+    pass_results: list[PassResult],
+    usage: RunUsage,
+    commit_sha: str,
+    batch_id: str | None,
+) -> int:
+    """Reconcile, report, ship — shared by batch collect and agentic run."""
+    now = utc_now_iso()
+    rr = reconcile(state, pass_results, config, commit_sha, now=now)
+    report_md = render_report(
+        repo_name=git_repo_name(root),
+        commit_sha=commit_sha,
+        completed_at=now,
+        model=config.model,
+        reconcile_result=rr,
+        usage=usage,
+        config=config,
+    )
+    write_reports(
+        report_md,
+        root / config.reporting.output_dir,
+        commit_sha,
+        now,
+        config.state.reports_retention_days,
+    )
+    run = RunSummary(
+        run_id=f"{now[:10]}-{commit_sha[:7]}",
+        commit_sha=commit_sha,
+        batch_id=batch_id,
+        completed_at=now,
+        counts=rr.counts,
+        incomplete_passes=rr.incomplete_passes,
+        usage=usage,
+    )
+    rr.state.runs.append(run)
+    rr.state.pending_batch = None
+    save_state(root / config.state.path, rr.state, config.state.runs_retention)
+
+    try:
+        ship_results(root, config)
+    except ResultsShippingError as e:
+        print(f"ERROR shipping results: {e}", file=sys.stderr)
+        return 1
+
+    print(f"Reconciled run {run.run_id}: {rr.counts.model_dump()}")
+    fail, reason = should_fail(rr, config)
+    if fail:
+        print(f"fail_on triggered: {reason}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_agentic(
+    root: Path,
+    config: MoralConfig,
+    *,
+    i_understand: bool = False,
+    dry_run: bool = False,
+    force: bool = False,
+) -> int:
+    """Blocking agentic review (Messages API + tools). No Batches discount."""
+    if not _privacy_ok(config, i_understand):
+        raise CommandError(
+            "Privacy gate: set privacy.acknowledge_anthropic_upload: true in moral.yaml "
+            "or pass --i-understand-code-leaves-this-machine",
+            exit_code=1,
+        )
+
+    print(
+        "WARNING: agentic mode uses the live Messages API (no Message Batches discount). "
+        "Cost is typically higher than batch mode.",
+        file=sys.stderr,
+    )
+
+    with state_lock(root / config.state.path):
+        state = load_state(root / config.state.path)
+        if state.pending_batch is not None and not force:
+            raise CommandError(
+                f"pending_batch already set ({state.pending_batch.batch_id}). "
+                "Finish with moral collect, or pass --force to abandon it in state before agentic.",
+                exit_code=1,
+            )
+        if state.pending_batch is not None and force:
+            print(
+                f"WARNING: abandoning in-flight batch {state.pending_batch.batch_id} in state "
+                "(no API cancel in v1; Anthropic may still bill/complete it).",
+                file=sys.stderr,
+            )
+            state.pending_batch = None
+            save_state(root / config.state.path, state, config.state.runs_retention)
+
+        from moral.pack import select_paths
+
+        allowed = select_paths(root, config)
+        print(
+            f"agentic: {len(allowed)} allowlisted files under {root} "
+            f"(max_turns={config.agentic.max_turns}, max_files_read={config.agentic.max_files_read})"
+        )
+        if dry_run:
+            print("dry-run: not calling Anthropic (agentic)")
+            for p in allowed[:50]:
+                print(f"  {p}")
+            if len(allowed) > 50:
+                print(f"  ... and {len(allowed) - 50} more")
+            return 0
+
+        api_key = os.environ.get("ANTHROPIC_API_KEY")
+        if not api_key:
+            raise CommandError("ANTHROPIC_API_KEY is required for agentic mode", exit_code=1)
+
+        from moral.agentic import run_agentic_review
+
+        def on_pass(kind: str, pass_id: str) -> None:
+            print(f"agentic {kind}: {pass_id}")
+
+        def on_turn(turn: int, kind: str) -> None:
+            print(f"  turn {turn}/{config.agentic.max_turns} ({kind})")
+
+        pass_results, usage = run_agentic_review(
+            root=root,
+            config=config,
+            state=state,
+            api_key=api_key,
+            base_url=os.environ.get("ANTHROPIC_BASE_URL"),
+            on_pass=on_pass,
+            on_turn=on_turn,
+        )
+        commit = git_commit_sha(root)
+        # Reload state in case anything else changed; we hold the lock for the whole run.
+        state = load_state(root / config.state.path)
+        return _finalize_pass_results(
+            root,
+            config,
+            state,
+            pass_results=pass_results,
+            usage=usage,
+            commit_sha=commit,
+            batch_id=None,
+        )
+
+
 def cmd_submit(
     root: Path,
     config: MoralConfig,
@@ -70,7 +219,17 @@ def cmd_submit(
     force: bool = False,
     i_understand: bool = False,
     dry_run: bool = False,
+    agentic: bool = False,
 ) -> int:
+    if _effective_mode(config, agentic) == "agentic":
+        return cmd_agentic(
+            root,
+            config,
+            i_understand=i_understand,
+            dry_run=dry_run,
+            force=force,
+        )
+
     if not _privacy_ok(config, i_understand):
         raise CommandError(
             "Privacy gate: set privacy.acknowledge_anthropic_upload: true in moral.yaml "
@@ -98,7 +257,11 @@ def cmd_submit(
         base_url = os.environ.get("ANTHROPIC_BASE_URL")
         pack = refine_token_count(pack, api_key, config.model, base_url)
         if pack.token_estimate > config.context.max_input_tokens:
-            raise CommandError("packed context exceeds max_input_tokens", exit_code=2)
+            raise CommandError(
+                "packed context exceeds max_input_tokens "
+                "(try moral run --agentic for large repos)",
+                exit_code=2,
+            )
 
         requests = build_batch_requests(packed_text=pack.packed_text, config=config, state=state)
         commit = git_commit_sha(root)
@@ -176,49 +339,15 @@ def _reconcile_ended(
         client=client,
         raw_dir=raw_dir,
     )
-    now = utc_now_iso()
-    rr = reconcile(state, pass_results, config, pending.commit_sha, now=now)
-    report_md = render_report(
-        repo_name=git_repo_name(root),
-        commit_sha=pending.commit_sha,
-        completed_at=now,
-        model=config.model,
-        reconcile_result=rr,
+    return _finalize_pass_results(
+        root,
+        config,
+        state,
+        pass_results=pass_results,
         usage=usage,
-        config=config,
-    )
-    write_reports(
-        report_md,
-        root / config.reporting.output_dir,
-        pending.commit_sha,
-        now,
-        config.state.reports_retention_days,
-    )
-    run = RunSummary(
-        run_id=f"{now[:10]}-{pending.commit_sha[:7]}",
         commit_sha=pending.commit_sha,
         batch_id=pending.batch_id,
-        completed_at=now,
-        counts=rr.counts,
-        incomplete_passes=rr.incomplete_passes,
-        usage=usage,
     )
-    rr.state.runs.append(run)
-    rr.state.pending_batch = None
-    save_state(root / config.state.path, rr.state, config.state.runs_retention)
-
-    try:
-        ship_results(root, config)
-    except ResultsShippingError as e:
-        print(f"ERROR shipping results: {e}", file=sys.stderr)
-        return 1
-
-    print(f"Reconciled run {run.run_id}: {rr.counts.model_dump()}")
-    fail, reason = should_fail(rr, config)
-    if fail:
-        print(f"fail_on triggered: {reason}", file=sys.stderr)
-        return 1
-    return 0
 
 
 def _format_elapsed(seconds: float) -> str:
@@ -354,14 +483,19 @@ def cmd_run(
     timeout: int | None = None,
     force: bool = False,
     i_understand: bool = False,
+    agentic: bool = False,
 ) -> int:
-    """Submit a batch, then poll until it ends (or max age / timeout) and reconcile."""
+    """Submit a batch and wait, or run a blocking agentic review when mode is agentic."""
+    if _effective_mode(config, agentic) == "agentic":
+        print("moral run: agentic Messages API tool loop (blocking; no Batches)")
+        return cmd_agentic(root, config, i_understand=i_understand, force=force)
+
     timeout = timeout if timeout is not None else config.collect.timeout_seconds
     print(
         "moral run: submit + wait for results "
         f"(poll {config.collect.poll_interval_seconds}s, timeout {timeout}s)"
     )
-    rc = cmd_submit(root, config, force=force, i_understand=i_understand)
+    rc = cmd_submit(root, config, force=force, i_understand=i_understand, agentic=False)
     if rc != 0:
         return rc
     return cmd_collect(root, config, wait=True, timeout=timeout)

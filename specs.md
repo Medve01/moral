@@ -4,6 +4,9 @@
 - Revised from critique P0/must-decide items. Locked finding identity, status machine, collect retries, JSON envelopes, secrets/auth, and Actions schedule. Renamed CLI/paths/docs to **moral**. Soft spots tightened (fuzzy dedupe, `fail_on` timing, retention, triage CLI).
 - Follow-up: confirmed Anthropic model/`effort`/Batches cache facts from platform docs (replaced “spike later”); made results shipping configurable (git + non-default-branch options); deferred package publish channel.
 
+**Changelog (2026-12-09):**
+- Opt-in **agentic** review mode (`mode: agentic` / `--agentic`): live Messages API with `list_files` / `read_file` / `submit_*` tools instead of one-shot pack → Message Batches. Same fingerprint/reconcile/report/state pipeline. Default remains `mode: batch`.
+
 ---
 
 ## 1. Objective
@@ -92,11 +95,15 @@ Operators may combine destinations (e.g. `ci_artifacts` + `git_orphan_branch`) v
 
 ### Core Workflow
 
+**Batch mode (`mode: batch`, default):**
+
 1. **Pack:** Collect files per include/exclude, strip secrets/binaries (§3.3), verify token count.
 2. **Submit:** Build multi-pass JSONL batch (prompt caching on packed codebase) + verification pass for open findings. Persist `batch_id` + `commit_sha` to state.
 3. **Collect:** Poll or run on follow-up schedule until `processing_status == "ended"` (or timeout). Download results; handle partial failures / refusals; parse JSON envelopes.
 4. **Reconcile:** Apply verify verdicts, dedupe discovery findings, classify with fingerprints and conflict rules (§7).
 5. **Report:** Write timestamped Markdown + `LATEST.md`, update state, log token usage and estimated cost; apply `fail_on_*` exit codes.
+
+**Agentic mode (`mode: agentic` or `--agentic`):** For repos that exceed `max_input_tokens` when packed. Skips one-shot pack → Batches. Runs a blocking Messages API tool loop per discovery/verify pass (`list_files`, `read_file`, `submit_findings` / `submit_verdicts`) bounded by the same include/exclude and §3.3 safety policy. Then the same reconcile → report → ship steps. **No Message Batches discount** — operators accept higher cost. Privacy gate still required. `collect` is unused for agentic runs (`submit --agentic` / `run --agentic` complete synchronously).
 
 ### 3.2 Auth & runtime config
 
@@ -130,6 +137,8 @@ model: "claude-fable-5-2" # Claude API ID — confirmed Batches-compatible (§4.
 effort: "medium"
 # Hard cap on thinking + visible output combined. Raise for high/xhigh/max (thinking is always on for Fable 5.2).
 max_tokens: 32000
+# batch = pack + Message Batches (default). agentic = live Messages tool loop for oversized repos.
+mode: batch
 
 privacy:
   acknowledge_anthropic_upload: false # must be true (or CLI override) before submit/run
@@ -201,6 +210,11 @@ verify:
 # Prompt-cache TTL on the shared codebase block (Batches recommend 1h).
 cache:
   ttl: "1h" # 5m | 1h → cache_control: {type: ephemeral, ttl: ...}
+
+# Only used when mode is agentic (or --agentic).
+agentic:
+  max_turns: 40       # Messages rounds per discovery/verify pass
+  max_files_read: 100 # hard cap on read_file calls per pass
 ```
 
 ### 4.1 Confirmed Anthropic API facts (docs, not a deferred spike)
@@ -520,8 +534,9 @@ Package entrypoint: `moral` (setuptools/uvicorn-style script: `moral = moral.cli
 moral pack [--config moral.yaml]
 # Packs repo, prints file list + token/cost estimate. Offline heuristic if no API key.
 
-moral submit [--config moral.yaml] [--force] [--i-understand-code-leaves-this-machine]
-# Packs, submits batch, writes pending_batch. Honors privacy gate.
+moral submit [--config moral.yaml] [--force] [--i-understand-code-leaves-this-machine] [--agentic] [--dry-run]
+# Batch: packs, submits batch, writes pending_batch. Honors privacy gate.
+# Agentic (--agentic or mode: agentic): blocking tool-loop review + reconcile (no pending_batch).
 
 moral collect [--config moral.yaml] [--wait] [--timeout 86400]
 # If pending_batch absent → no-op exit 0.
@@ -529,8 +544,9 @@ moral collect [--config moral.yaml] [--wait] [--timeout 86400]
 # If --wait → poll until ended or timeout.
 # On ended → reconcile, report, clear pending_batch, apply fail_on_* exit codes.
 
-moral run [--config moral.yaml] [--timeout 86400]
-# submit + collect --wait. Prints progress on each poll.
+moral run [--config moral.yaml] [--timeout 86400] [--agentic]
+# Batch: submit + collect --wait. Prints progress on each poll.
+# Agentic: same as submit --agentic (blocking Messages tool loop).
 
 moral list [--status open|resolved|accepted_risk|all]
 moral show <FINDING_ID>
