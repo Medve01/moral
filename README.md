@@ -1,6 +1,6 @@
 # moral
 
-Lightweight CLI for periodic, whole-repository security reviews using the **Anthropic Message Batches API** (`claude-fable-5-2`). Packs the repo, submits multi-pass discovery + verify batches, reconciles findings by fingerprint, and writes Markdown reports under `.moral/`.
+Lightweight CLI for periodic, whole-repository security reviews using Anthropic (`claude-fable-5-2`). Default path: pack the repo and submit multi-pass discovery + verify via the **Message Batches API**. Opt-in **agentic** mode uses a live Messages API tool loop (list/read files) when the packed context is too large for one-shot upload. Both paths reconcile findings by fingerprint and write Markdown reports under `.moral/`.
 
 See [`specs.md`](./specs.md) for the locked v1 design.
 
@@ -61,6 +61,37 @@ moral collect
 ```
 
 `moral collect --wait` is the same blocking poll used by `moral run` after submit. Add `--root` / `--config` when the target is not cwd.
+
+### Agentic mode (large repos)
+
+**When to use batch (default):** Repo packs under `context.max_input_tokens`. Cheaper (Batches discount + shared prompt cache). Prefer for scheduled weekly reviews.
+
+**When to use agentic:** `moral pack` / `submit` fails with `packed context exceeds max_input_tokens`, or the tree is too large to pack safely. The model explores with `list_files` / `read_file` under the same include/exclude and secret-redaction bounds — no full-repo pack.
+
+**Cost warning:** Agentic uses the **live Messages API** (no Message Batches discount). Expect higher token spend and longer wall-clock time than batch mode. Privacy acknowledgement is still required for live runs.
+
+Config (`moral.yaml`):
+
+```yaml
+mode: agentic   # or keep mode: batch and pass --agentic on the CLI
+agentic:
+  max_turns: 40
+  max_files_read: 100
+```
+
+Example against another repo:
+
+```bash
+moral run --agentic --root /path/to/large-repo \
+  --config ./moral.yaml \
+  --i-understand-code-leaves-this-machine
+```
+
+`submit --agentic` runs the same blocking review (there is no async batch to `collect`). Dry-run lists the allowlisted paths without calling Anthropic:
+
+```bash
+moral submit --agentic --dry-run --root /path/to/large-repo --i-understand-code-leaves-this-machine
+```
 
 ### Triage
 

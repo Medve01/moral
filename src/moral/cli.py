@@ -83,7 +83,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("pack", help="Pack repo and print token estimate", parents=[common])
 
-    sp_submit = sub.add_parser("submit", help="Pack and submit Message Batch", parents=[common])
+    sp_submit = sub.add_parser(
+        "submit",
+        help="Pack and submit Message Batch (or run agentic review with --agentic)",
+        parents=[common],
+    )
     sp_submit.add_argument("--force", action="store_true", help="Abandon existing pending_batch in state")
     sp_submit.add_argument(
         "--i-understand-code-leaves-this-machine",
@@ -94,7 +98,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_submit.add_argument(
         "--dry-run",
         action="store_true",
-        help="Build batch JSONL without calling Anthropic",
+        help="Build batch JSONL (or list agentic allowlist) without calling Anthropic",
+    )
+    sp_submit.add_argument(
+        "--agentic",
+        action="store_true",
+        help="Use live Messages API tool loop instead of Message Batches (higher cost)",
     )
 
     sp_collect = sub.add_parser(
@@ -116,14 +125,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_run = sub.add_parser(
         "run",
-        help="Submit a batch and wait until it ends, then reconcile/report",
+        help="Submit a batch and wait, or run agentic review with --agentic",
         parents=[common],
     )
     sp_run.add_argument(
         "--timeout",
         type=int,
         default=None,
-        help="Seconds to wait after submit (default: collect.timeout_seconds)",
+        help="Seconds to wait after submit (default: collect.timeout_seconds; batch mode only)",
     )
     sp_run.add_argument("--force", action="store_true", help="Abandon existing pending_batch in state")
     sp_run.add_argument(
@@ -131,6 +140,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="i_understand",
         help="Privacy acknowledgement override",
+    )
+    sp_run.add_argument(
+        "--agentic",
+        action="store_true",
+        help="Use live Messages API tool loop instead of Message Batches (higher cost)",
     )
 
     sp_list = sub.add_parser("list", help="List findings", parents=[common])
@@ -185,6 +199,7 @@ def main(argv: list[str] | None = None) -> None:
                 force=args.force,
                 i_understand=args.i_understand,
                 dry_run=args.dry_run,
+                agentic=args.agentic,
             )
         elif args.command == "collect":
             code = cmd_collect(root, config, wait=args.wait, timeout=args.timeout)
@@ -195,6 +210,7 @@ def main(argv: list[str] | None = None) -> None:
                 timeout=args.timeout,
                 force=args.force,
                 i_understand=args.i_understand,
+                agentic=args.agentic,
             )
         elif args.command == "list":
             code = cmd_list(root, config, status=args.status)

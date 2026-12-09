@@ -1,6 +1,9 @@
 model: "claude-fable-5-2"
 effort: "medium"
 max_tokens: 32000
+# batch = pack whole repo into Message Batches (default, cheaper).
+# agentic = live Messages API with list/read tools (for repos over max_input_tokens; higher cost).
+mode: batch
 
 privacy:
   acknowledge_anthropic_upload: false
@@ -68,3 +71,7 @@ verify:
 
 cache:
   ttl: "1h"
+
+agentic:
+  max_turns: 40
+  max_files_read: 100

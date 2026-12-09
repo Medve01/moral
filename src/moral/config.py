@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 Confidence = Literal["low", "medium", "high"]
 SeverityOrNone = Literal["none", "low", "medium", "high", "critical"]
+ReviewMode = Literal["batch", "agentic"]
 Destination = Literal[
     "git_default_branch",
     "git_orphan_branch",
@@ -119,19 +120,41 @@ class CacheConfig(BaseModel):
     ttl: CacheTtl = "1h"
 
 
+class AgenticConfig(BaseModel):
+    """Live Messages API tool loop (no Batches). Used when mode is agentic."""
+
+    max_turns: int = 40
+    max_files_read: int = 100
+
+    @field_validator("max_turns")
+    @classmethod
+    def _floor_turns(cls, v: int) -> int:
+        return max(1, v)
+
+    @field_validator("max_files_read")
+    @classmethod
+    def _floor_files(cls, v: int) -> int:
+        return max(1, v)
+
+
 class MoralConfig(BaseModel):
     model: str = "claude-fable-5-2"
     effort: Effort = "medium"
     max_tokens: int = 32000
+    # batch = one-shot pack + Message Batches (default). agentic = live tool loop.
+    mode: ReviewMode = "batch"
     privacy: PrivacyConfig = Field(default_factory=PrivacyConfig)
     context: ContextConfig = Field(default_factory=ContextConfig)
-    passes: list[PassConfig] = Field(default_factory=lambda: list(DEFAULT_PASSES))
+    passes: list[PassConfig] = Field(
+        default_factory=lambda: [p.model_copy() for p in DEFAULT_PASSES]
+    )
     reporting: ReportingConfig = Field(default_factory=ReportingConfig)
     results: ResultsConfig = Field(default_factory=ResultsConfig)
     collect: CollectConfig = Field(default_factory=CollectConfig)
     state: StateConfig = Field(default_factory=StateConfig)
     verify: VerifyConfig = Field(default_factory=VerifyConfig)
     cache: CacheConfig = Field(default_factory=CacheConfig)
+    agentic: AgenticConfig = Field(default_factory=AgenticConfig)
 
     @model_validator(mode="after")
     def _validate_encrypted_remote(self) -> MoralConfig:
