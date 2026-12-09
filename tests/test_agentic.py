@@ -10,7 +10,12 @@ from unittest.mock import patch
 import pytest
 import yaml
 
-from moral.agentic import RepoExplorer, run_agentic_review, run_tool_loop
+from moral.agentic import (
+    RepoExplorer,
+    create_message,
+    run_agentic_review,
+    run_tool_loop,
+)
 from moral.cli import build_parser, main
 from moral.commands import CommandError, cmd_agentic, cmd_pack, cmd_run, cmd_submit
 from moral.config import MoralConfig, load_config
@@ -35,19 +40,45 @@ def _agentic_cfg() -> MoralConfig:
     return cfg
 
 
+class _ScriptedStream:
+    """Context manager mimicking ``client.messages.stream(...)``."""
+
+    def __init__(self, message):
+        self._message = message
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def get_final_message(self):
+        return self._message
+
+
 class ScriptedMessagesClient:
     """Anthropic Messages client stand-in driven by a queue of responses."""
 
     def __init__(self, responses: list):
         self._responses = list(responses)
         self.calls: list[dict] = []
-        self.messages = SimpleNamespace(create=self.create)
+        self.create_calls: list[dict] = []
+        self.stream_calls: list[dict] = []
+        self.messages = SimpleNamespace(create=self.create, stream=self.stream)
 
-    def create(self, **kwargs):
+    def _next(self, **kwargs):
         self.calls.append(kwargs)
         if not self._responses:
             raise AssertionError("ScriptedMessagesClient: no more responses")
         return self._responses.pop(0)
+
+    def create(self, **kwargs):
+        self.create_calls.append(kwargs)
+        return self._next(**kwargs)
+
+    def stream(self, **kwargs):
+        self.stream_calls.append(kwargs)
+        return _ScriptedStream(self._next(**kwargs))
 
 
 def _tool_use_msg(tool_name: str, tool_input: dict, tool_id: str = "tool_1", usage=None):
@@ -83,6 +114,15 @@ def _text_msg(text: str, stop_reason: str = "end_turn", usage=None):
             "cache_read_input_tokens": 0,
         },
     )
+
+
+def _tool_use_blocks_name(message) -> str | None:
+    content = getattr(message, "content", None) or []
+    for block in content:
+        btype = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+        if btype == "tool_use":
+            return block.get("name") if isinstance(block, dict) else getattr(block, "name", None)
+    return None
 
 
 class TestRepoExplorer:
@@ -173,6 +213,75 @@ class TestAgenticLoopMocked:
         assert usage.input_tokens >= 30
         assert len(client.calls) == 3
         assert "tools" in client.calls[0]
+        # Prefer stream path (SDK long-request requirement for high max_tokens).
+        assert len(client.stream_calls) == 3
+        assert client.create_calls == []
+
+    def test_create_message_streams_when_nonstreaming_would_fail(self, repo: Path):
+        """Regression: anthropic SDK raises ValueError on non-streaming high max_tokens."""
+        cfg = _agentic_cfg()
+        assert cfg.max_tokens >= 32000
+        finding = make_finding().model_dump(mode="json")
+        streaming_error = ValueError(
+            "Streaming is required for operations that may take longer than 10 minutes. "
+            "See https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/python#long-requests"
+        )
+
+        class StreamingOnlyClient:
+            def __init__(self) -> None:
+                self.create_calls = 0
+                self.stream_calls = 0
+                self.messages = SimpleNamespace(create=self.create, stream=self.stream)
+
+            def create(self, **kwargs):
+                self.create_calls += 1
+                raise streaming_error
+
+            def stream(self, **kwargs):
+                self.stream_calls += 1
+                assert kwargs.get("max_tokens") == cfg.max_tokens
+                assert "tools" in kwargs
+                return _ScriptedStream(
+                    _tool_use_msg("submit_findings", {"findings": [finding]}, "t1")
+                )
+
+        client = StreamingOnlyClient()
+        # Direct helper: must use stream, never hit create's ValueError.
+        msg = create_message(
+            client,
+            model=cfg.model,
+            max_tokens=cfg.max_tokens,
+            messages=[{"role": "user", "content": "audit"}],
+            tools=[],
+        )
+        assert client.stream_calls == 1
+        assert client.create_calls == 0
+        assert _tool_use_blocks_name(msg) == "submit_findings"
+
+        explorer = RepoExplorer(root=repo, config=cfg)
+        from moral.agentic import _discovery_tools
+
+        submitted, _stop, _text, usage = run_tool_loop(
+            client=client,
+            config=cfg,
+            explorer=explorer,
+            kind="discovery",
+            user_prompt="audit",
+            tools=_discovery_tools(),
+        )
+        assert submitted is not None
+        assert submitted["findings"][0]["title"] == finding["title"]
+        assert client.stream_calls == 2
+        assert client.create_calls == 0
+        assert usage.input_tokens >= 10
+
+    def test_create_message_falls_back_to_create_without_stream(self):
+        """Test doubles that only stub create() still work."""
+        response = _text_msg("ok")
+        client = SimpleNamespace(
+            messages=SimpleNamespace(create=lambda **kwargs: response)
+        )
+        assert create_message(client, model="x", max_tokens=100, messages=[]) is response
 
     def test_run_agentic_review_end_to_end(self, repo: Path, api_key):
         cfg = _agentic_cfg()
